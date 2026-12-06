@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --color-civic-primary: #087A4B;
+  --color-civic-dark: #064E3B;
+  --color-civic-navy: #102A43;
+  --color-civic-bg: #F5F8F6;
+  --font-bangla: "Hind Siliguri", "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-english: "Plus Jakarta Sans", "Hind Siliguri", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+.pothsheba-leaflet-map .leaflet-pane,
+.pothsheba-leaflet-map .leaflet-top,
+.pothsheba-leaflet-map .leaflet-bottom {
+  z-index: 10;
+}
+
+.pothsheba-leaflet-map .leaflet-control-attribution {
+  font-size: 10px;
+}
+
+.pothsheba-map-marker {
+  background: transparent;
+  border: none;
+}
+
+:root {
+  color-scheme: light;
+  --ps-primary: #087A4B;
+  --ps-dark-green: #064E3B;
+  --ps-navy: #102A43;
+  --ps-bg: #F5F8F6;
+}
+
+html[lang="bn"] body {
+  font-family: var(--font-bangla);
+}
+
+html[lang="en"] body {
+  font-family: var(--font-english);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PothSheba — পথসেবা",
+  "description": "IoT- and AI-Based Road Assistance and Hazard Warning Solution — Smarter Roads, Safer Bangladesh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
