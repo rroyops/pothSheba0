@@ -2,9 +2,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { getServerConfig } from './server/config/env.ts';
-import { closeDatabase, getDatabase } from './server/db/connection.ts';
-import { runMigrations } from './server/db/migrate.ts';
+import { getServerConfig, isCorsOriginAllowed } from './server/config/env.ts';
+import { closeDatabase, ensureDatabaseReady } from './server/db/connection.ts';
 import {
   createRateLimiters,
   type RateLimitConfigOverrides,
@@ -28,9 +27,32 @@ export interface CreateApiAppOptions {
   rateLimits?: RateLimitConfigOverrides;
 }
 
+function isSameHostOrigin(origin: string, req: Request): boolean {
+  const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '')
+    .toString()
+    .split(',')[0]
+    .trim();
+  if (!hostHeader) {
+    return false;
+  }
+  try {
+    return new URL(origin).host === hostHeader;
+  } catch {
+    return false;
+  }
+}
+
 export function createApiApp(options?: CreateApiAppOptions): express.Express {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const reqWithFlag = req as Request & { _body?: boolean };
+    if (req.body !== undefined && req.readableEnded && !reqWithFlag._body) {
+      reqWithFlag._body = true;
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -41,6 +63,50 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
         : `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     res.setHeader('X-Request-Id', rawId);
     runWithCorrelationContext(rawId, () => next());
+  });
+
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (requestOrigin) {
+      res.setHeader('Vary', 'Origin');
+      const config = getServerConfig();
+      const allowed =
+        isSameHostOrigin(requestOrigin, req) ||
+        isCorsOriginAllowed(requestOrigin, config.corsAllowedOrigins);
+
+      if (allowed) {
+        res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, X-Requested-With, X-Request-Id'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      } else if (req.method.toUpperCase() === 'OPTIONS') {
+        res.status(403).json({
+          error: 'CORS origin not allowed.',
+          code: 'CORS_FORBIDDEN',
+        });
+        return;
+      }
+    }
+
+    if (req.method.toUpperCase() === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+
+    next();
+  });
+
+  app.use('/api', async (_req: Request, _res: Response, next: NextFunction) => {
+    try {
+      await ensureDatabaseReady();
+      next();
+    } catch (err) {
+      next(err);
+    }
   });
 
   const rateLimiters = createRateLimiters(options?.rateLimits);
@@ -87,8 +153,7 @@ export function createApiApp(options?: CreateApiAppOptions): express.Express {
 
 async function startServer(): Promise<void> {
   const config = getServerConfig();
-  const db = getDatabase();
-  runMigrations(db);
+  await ensureDatabaseReady();
 
   const app = createApiApp();
 
@@ -113,8 +178,9 @@ async function startServer(): Promise<void> {
 
   const shutdown = () => {
     server.close(() => {
-      closeDatabase();
-      process.exit(0);
+      void closeDatabase().finally(() => {
+        process.exit(0);
+      });
     });
   };
   process.on('SIGINT', shutdown);

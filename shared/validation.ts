@@ -49,7 +49,8 @@ export const EVIDENCE_EXTENSION_BY_MIME: Record<
   'application/pdf': '.pdf',
 };
 
-export const MAX_EVIDENCE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_EVIDENCE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB per-file backend cap
+export const MAX_EVIDENCE_BATCH_BYTES = 4 * 1024 * 1024; // 4 MB safe total upload batch cap for serverless payload limit
 export const MAX_EVIDENCE_FILES_PER_REPORT = 3;
 
 export const ALL_REPORT_STATUSES = [

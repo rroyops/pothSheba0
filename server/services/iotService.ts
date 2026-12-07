@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import {
+  classifyHazardSensorLevel,
+  thresholdLevelToSeverity,
+} from '../../shared/monitoring.ts';
+import type { AppDatabase } from '../db/types.ts';
+import { appendGovernanceAuditLog } from '../security/governanceAudit.ts';
 import {
   ALL_SENSOR_SOURCE_TYPES,
   ALL_SENSOR_STATUSES,
@@ -10,13 +15,8 @@ import {
   type SensorTypeValue,
   type SrsRoleValue,
 } from '../validation/validators.ts';
-import {
-  classifyHazardSensorLevel,
-  thresholdLevelToSeverity,
-} from '../../shared/monitoring.ts';
-import type { PublicUserAccount } from './authService.ts';
 import { dispatchAlertsForReport } from './alertService.ts';
-import { appendGovernanceAuditLog } from '../security/governanceAudit.ts';
+import type { PublicUserAccount } from './authService.ts';
 
 export class IoTServiceError extends Error {
   status: number;
@@ -118,8 +118,8 @@ function mapRawSensor(row: RawSensorRow): IoTSensorDto {
     is_simulated: row.source_type === 'simulated_iot',
     telemetry_origin: getTelemetryOrigin(row.source_type),
     location: {
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
       address: row.address,
       area_name: row.area_name,
     },
@@ -132,7 +132,7 @@ function mapRawSensor(row: RawSensorRow): IoTSensorDto {
         ? {
             reading_id: row.last_reading_id,
             data_type: row.last_data_type,
-            value: row.last_value,
+            value: Number(row.last_value),
             unit: row.last_unit,
             received_at: row.last_received_at,
           }
@@ -167,46 +167,47 @@ function validateDomainRangeForSensorType(sensorType: SensorTypeValue, value: nu
   }
 }
 
-export function listSensors(db: DatabaseSync, actor: PublicUserAccount): IoTSensorDto[] {
+export async function listSensors(
+  db: AppDatabase,
+  actor: PublicUserAccount
+): Promise<IoTSensorDto[]> {
   if (!IOT_READ_ROLES.includes(actor.role)) {
     throw new IoTServiceError(403, 'FORBIDDEN_ROLE', 'Not authorized to view IoT sensors.');
   }
 
-  const rows = db
-    .prepare(
-      `SELECT
-         s.sensor_id,
-         s.location_id,
-         s.sensor_type,
-         s.source_type,
-         s.sensor_status,
-         l.latitude,
-         l.longitude,
-         l.address,
-         l.area_name,
-         lr.reading_id AS last_reading_id,
-         lr.data_type AS last_data_type,
-         lr.value AS last_value,
-         lr.unit AS last_unit,
-         lr.received_at AS last_received_at
-       FROM iot_sensors s
-       JOIN location_data l ON l.location_id = s.location_id
-       LEFT JOIN incoming_sensor_data lr ON lr.reading_id = (
-         SELECT d.reading_id
-         FROM incoming_sensor_data d
-         WHERE d.sensor_id = s.sensor_id
-         ORDER BY d.received_at DESC, d.rowid DESC
-         LIMIT 1
-       )
-       ORDER BY s.sensor_id ASC`
-    )
-    .all() as unknown as RawSensorRow[];
+  const rows = await db.all<RawSensorRow>(
+    `SELECT
+       s.sensor_id,
+       s.location_id,
+       s.sensor_type,
+       s.source_type,
+       s.sensor_status,
+       l.latitude,
+       l.longitude,
+       l.address,
+       l.area_name,
+       lr.reading_id AS last_reading_id,
+       lr.data_type AS last_data_type,
+       lr.value AS last_value,
+       lr.unit AS last_unit,
+       lr.received_at AS last_received_at
+     FROM iot_sensors s
+     JOIN location_data l ON l.location_id = s.location_id
+     LEFT JOIN incoming_sensor_data lr ON lr.reading_id = (
+       SELECT d.reading_id
+       FROM incoming_sensor_data d
+       WHERE d.sensor_id = s.sensor_id
+       ORDER BY d.received_at DESC, d.reading_id DESC
+       LIMIT 1
+     )
+     ORDER BY s.sensor_id ASC`
+  );
 
   return rows.map(mapRawSensor);
 }
 
-export function registerSensor(
-  db: DatabaseSync,
+export async function registerSensor(
+  db: AppDatabase,
   actor: PublicUserAccount,
   input: {
     sensor_id: unknown;
@@ -218,7 +219,7 @@ export function registerSensor(
     address: unknown;
     area_name: unknown;
   }
-): IoTSensorDto {
+): Promise<IoTSensorDto> {
   if (!IOT_WRITE_ROLES.includes(actor.role)) {
     throw new IoTServiceError(
       403,
@@ -268,11 +269,11 @@ export function registerSensor(
   const areaName = String(input.area_name).trim();
   const locationId = `loc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const existing = db
-      .prepare(`SELECT 1 AS ok FROM iot_sensors WHERE upper(sensor_id) = upper(?)`)
-      .get(sensorId) as { ok: number } | undefined;
+  await db.transaction(async (tx) => {
+    const existing = await tx.get<{ ok: number }>(
+      `SELECT 1 AS ok FROM iot_sensors WHERE upper(sensor_id) = upper(?)`,
+      sensorId
+    );
     if (existing) {
       throw new IoTServiceError(
         409,
@@ -281,23 +282,28 @@ export function registerSensor(
       );
     }
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(locationId, latNum, lngNum, address, areaName);
+       VALUES (?, ?, ?, ?, ?)`,
+      locationId,
+      latNum,
+      lngNum,
+      address,
+      areaName
+    );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO iot_sensors (sensor_id, location_id, sensor_type, source_type, sensor_status)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(sensorId, locationId, sensorType, sourceType, sensorStatus);
+       VALUES (?, ?, ?, ?, ?)`,
+      sensorId,
+      locationId,
+      sensorType,
+      sourceType,
+      sensorStatus
+    );
+  });
 
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
-
-  appendGovernanceAuditLog(db, {
+  await appendGovernanceAuditLog(db, {
     actor_id: actor.user_id,
     actor_name: actor.full_name,
     actor_role: actor.role,
@@ -325,12 +331,12 @@ export function registerSensor(
   };
 }
 
-export function updateSensorStatus(
-  db: DatabaseSync,
+export async function updateSensorStatus(
+  db: AppDatabase,
   actor: PublicUserAccount,
   sensorIdRaw: string,
   sensorStatusRaw: unknown
-): IoTSensorDto {
+): Promise<IoTSensorDto> {
   if (!IOT_WRITE_ROLES.includes(actor.role)) {
     throw new IoTServiceError(
       403,
@@ -345,17 +351,18 @@ export function updateSensorStatus(
     throw new IoTServiceError(400, 'INVALID_SENSOR_STATUS', 'Invalid sensor_status value.');
   }
 
-  const existing = db
-    .prepare(`SELECT sensor_id, sensor_status FROM iot_sensors WHERE sensor_id = ?`)
-    .get(sensorId) as { sensor_id: string; sensor_status: SensorStatusValue } | undefined;
+  const existing = await db.get<{ sensor_id: string; sensor_status: SensorStatusValue }>(
+    `SELECT sensor_id, sensor_status FROM iot_sensors WHERE sensor_id = ?`,
+    sensorId
+  );
   if (!existing) {
     throw new IoTServiceError(404, 'UNKNOWN_SENSOR', 'Registered sensor not found.');
   }
 
-  db.prepare(`UPDATE iot_sensors SET sensor_status = ? WHERE sensor_id = ?`).run(nextStatus, sensorId);
+  await db.run(`UPDATE iot_sensors SET sensor_status = ? WHERE sensor_id = ?`, nextStatus, sensorId);
 
   if (existing.sensor_status !== nextStatus) {
-    appendGovernanceAuditLog(db, {
+    await appendGovernanceAuditLog(db, {
       actor_id: actor.user_id,
       actor_name: actor.full_name,
       actor_role: actor.role,
@@ -366,7 +373,7 @@ export function updateSensorStatus(
     });
   }
 
-  const all = listSensors(db, actor);
+  const all = await listSensors(db, actor);
   const updated = all.find((s) => s.sensor_id === sensorId);
   if (!updated) {
     throw new IoTServiceError(404, 'UNKNOWN_SENSOR', 'Registered sensor not found.');
@@ -408,10 +415,10 @@ const DEMO_SIMULATED_SENSORS: Array<{
   },
 ];
 
-export function seedSimulatedSensors(
-  db: DatabaseSync,
+export async function seedSimulatedSensors(
+  db: AppDatabase,
   actor: PublicUserAccount
-): { createdCount: number; sensors: IoTSensorDto[] } {
+): Promise<{ createdCount: number; sensors: IoTSensorDto[] }> {
   if (!IOT_WRITE_ROLES.includes(actor.role)) {
     throw new IoTServiceError(
       403,
@@ -420,36 +427,41 @@ export function seedSimulatedSensors(
     );
   }
 
-  let createdCount = 0;
-  db.exec('BEGIN IMMEDIATE;');
-  try {
+  const createdCount = await db.transaction(async (tx) => {
+    let count = 0;
     for (const spec of DEMO_SIMULATED_SENSORS) {
-      const exists = db
-        .prepare(`SELECT 1 AS ok FROM iot_sensors WHERE sensor_id = ?`)
-        .get(spec.sensor_id) as { ok: number } | undefined;
+      const exists = await tx.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM iot_sensors WHERE sensor_id = ?`,
+        spec.sensor_id
+      );
       if (exists) continue;
 
       const locationId = `loc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      db.prepare(
+      await tx.run(
         `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(locationId, spec.latitude, spec.longitude, spec.address, spec.area_name);
+         VALUES (?, ?, ?, ?, ?)`,
+        locationId,
+        spec.latitude,
+        spec.longitude,
+        spec.address,
+        spec.area_name
+      );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO iot_sensors (sensor_id, location_id, sensor_type, source_type, sensor_status)
-         VALUES (?, ?, ?, 'simulated_iot', 'online')`
-      ).run(spec.sensor_id, locationId, spec.sensor_type);
+         VALUES (?, ?, ?, 'simulated_iot', 'online')`,
+        spec.sensor_id,
+        locationId,
+        spec.sensor_type
+      );
 
-      createdCount += 1;
+      count += 1;
     }
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+    return count;
+  });
 
   if (createdCount > 0) {
-    appendGovernanceAuditLog(db, {
+    await appendGovernanceAuditLog(db, {
       actor_id: actor.user_id,
       actor_name: actor.full_name,
       actor_role: actor.role,
@@ -462,12 +474,12 @@ export function seedSimulatedSensors(
 
   return {
     createdCount,
-    sensors: listSensors(db, actor),
+    sensors: await listSensors(db, actor),
   };
 }
 
-export function ingestSensorReading(
-  db: DatabaseSync,
+export async function ingestSensorReading(
+  db: AppDatabase,
   actor: PublicUserAccount,
   input: {
     sensor_id: unknown;
@@ -480,7 +492,7 @@ export function ingestSensorReading(
     received_at?: unknown;
     allow_duplicate?: boolean;
   }
-): SensorReadingDto {
+): Promise<SensorReadingDto> {
   if (!IOT_WRITE_ROLES.includes(actor.role)) {
     throw new IoTServiceError(
       403,
@@ -526,22 +538,19 @@ export function ingestSensorReading(
       ? new Date(input.received_at.trim()).toISOString()
       : new Date().toISOString();
 
-  const sensor = db
-    .prepare(
-      `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
-       FROM iot_sensors s
-       JOIN location_data l ON l.location_id = s.location_id
-       WHERE s.sensor_id = ?`
-    )
-    .get(sensorId) as
-    | {
-        sensor_id: string;
-        sensor_type: SensorTypeValue;
-        source_type: SensorSourceTypeValue;
-        sensor_status: SensorStatusValue;
-        area_name: string;
-      }
-    | undefined;
+  const sensor = await db.get<{
+    sensor_id: string;
+    sensor_type: SensorTypeValue;
+    source_type: SensorSourceTypeValue;
+    sensor_status: SensorStatusValue;
+    area_name: string;
+  }>(
+    `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
+     FROM iot_sensors s
+     JOIN location_data l ON l.location_id = s.location_id
+     WHERE s.sensor_id = ?`,
+    sensorId
+  );
 
   if (!sensor) {
     throw new IoTServiceError(
@@ -580,14 +589,13 @@ export function ingestSensorReading(
 
   let linkedReportInfo: { report_id: string; title: string; area_name: string } | null = null;
   if (reportId) {
-    const rep = db
-      .prepare(
-        `SELECT r.report_id, r.title, l.area_name
-         FROM problem_reports r
-         JOIN location_data l ON l.location_id = r.location_id
-         WHERE r.report_id = ?`
-      )
-      .get(reportId) as { report_id: string; title: string; area_name: string } | undefined;
+    const rep = await db.get<{ report_id: string; title: string; area_name: string }>(
+      `SELECT r.report_id, r.title, l.area_name
+       FROM problem_reports r
+       JOIN location_data l ON l.location_id = r.location_id
+       WHERE r.report_id = ?`,
+      reportId
+    );
     if (!rep) {
       throw new IoTServiceError(
         400,
@@ -600,12 +608,12 @@ export function ingestSensorReading(
 
   const readingId = customReadingId ?? `rd_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
+  await db.transaction(async (tx) => {
     if (customReadingId) {
-      const dupId = db
-        .prepare(`SELECT 1 AS ok FROM incoming_sensor_data WHERE reading_id = ?`)
-        .get(customReadingId) as { ok: number } | undefined;
+      const dupId = await tx.get<{ ok: number }>(
+        `SELECT 1 AS ok FROM incoming_sensor_data WHERE reading_id = ?`,
+        customReadingId
+      );
       if (dupId) {
         throw new IoTServiceError(
           409,
@@ -616,17 +624,17 @@ export function ingestSensorReading(
     }
 
     if (!input.allow_duplicate) {
-      const dupRecent = db
-        .prepare(
-          `SELECT reading_id, received_at
-           FROM incoming_sensor_data
-           WHERE sensor_id = ? AND data_type = ? AND value = ? AND unit = ?
-           ORDER BY received_at DESC
-           LIMIT 1`
-        )
-        .get(sensorId, dataType, numericValue, unit) as
-        | { reading_id: string; received_at: string }
-        | undefined;
+      const dupRecent = await tx.get<{ reading_id: string; received_at: string }>(
+        `SELECT reading_id, received_at
+         FROM incoming_sensor_data
+         WHERE sensor_id = ? AND data_type = ? AND value = ? AND unit = ?
+         ORDER BY received_at DESC, reading_id DESC
+         LIMIT 1`,
+        sensorId,
+        dataType,
+        numericValue,
+        unit
+      );
 
       if (dupRecent) {
         const deltaMs = Math.abs(Date.parse(receivedAt) - Date.parse(dupRecent.received_at));
@@ -640,16 +648,23 @@ export function ingestSensorReading(
       }
     }
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO incoming_sensor_data (
          reading_id, sensor_id, report_id, data_type, value, unit, received_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(readingId, sensorId, reportId, dataType, numericValue, unit, receivedAt);
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      readingId,
+      sensorId,
+      reportId,
+      dataType,
+      numericValue,
+      unit,
+      receivedAt
+    );
 
     if (linkedReportInfo) {
       const level = classifyHazardSensorLevel(sensor.sensor_type, numericValue);
       if (level !== 'normal') {
-        dispatchAlertsForReport(db, {
+        await dispatchAlertsForReport(tx, {
           reportId: linkedReportInfo.report_id,
           areaName: linkedReportInfo.area_name,
           title: linkedReportInfo.title,
@@ -663,12 +678,7 @@ export function ingestSensorReading(
         });
       }
     }
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return {
     reading_id: readingId,
@@ -696,35 +706,35 @@ function buildSimulatedMeasurement(sensorType: SensorTypeValue): {
     case 'water_depth':
       return {
         data_type: 'water_depth_cm',
-        value: Number((12 + rand * 28).toFixed(1)), // 12.0 - 40.0 cm
+        value: Number((12 + rand * 28).toFixed(1)),
         unit: 'cm',
       };
     case 'road_vibration':
       return {
         data_type: 'vibration_rms',
-        value: Number((3.5 + rand * 11.5).toFixed(2)), // 3.5 - 15.0 mm/s
+        value: Number((3.5 + rand * 11.5).toFixed(2)),
         unit: 'mm/s',
       };
     case 'traffic_density':
       return {
         data_type: 'traffic_flow',
-        value: Math.round(28 + rand * 62), // 28 - 90 veh/min
+        value: Math.round(28 + rand * 62),
         unit: 'veh/min',
       };
     case 'visibility':
       return {
         data_type: 'visibility_range',
-        value: Math.round(90 + rand * 360), // 90 - 450 m
+        value: Math.round(90 + rand * 360),
         unit: 'm',
       };
   }
 }
 
-export function generateSimulatedTelemetry(
-  db: DatabaseSync,
+export async function generateSimulatedTelemetry(
+  db: AppDatabase,
   actor: PublicUserAccount,
   options?: { sensor_id?: unknown; report_id?: unknown }
-): SensorReadingDto[] {
+): Promise<SensorReadingDto[]> {
   if (!IOT_WRITE_ROLES.includes(actor.role)) {
     throw new IoTServiceError(
       403,
@@ -745,37 +755,36 @@ export function generateSimulatedTelemetry(
 
   let linkedReportInfo: { report_id: string; title: string; area_name: string } | null = null;
   if (targetReportId) {
-    const rep = db
-      .prepare(
-        `SELECT r.report_id, r.title, l.area_name
-         FROM problem_reports r
-         JOIN location_data l ON l.location_id = r.location_id
-         WHERE r.report_id = ?`
-      )
-      .get(targetReportId) as { report_id: string; title: string; area_name: string } | undefined;
+    const rep = await db.get<{ report_id: string; title: string; area_name: string }>(
+      `SELECT r.report_id, r.title, l.area_name
+       FROM problem_reports r
+       JOIN location_data l ON l.location_id = r.location_id
+       WHERE r.report_id = ?`,
+      targetReportId
+    );
     if (!rep) {
       throw new IoTServiceError(400, 'UNKNOWN_REPORT_ID', 'Referenced report not found.');
     }
     linkedReportInfo = rep;
   }
 
-  let sensors: Array<{
+  type SimSensorRow = {
     sensor_id: string;
     sensor_type: SensorTypeValue;
     source_type: SensorSourceTypeValue;
     sensor_status: SensorStatusValue;
     area_name: string;
-  }> = [];
+  };
+  let sensors: SimSensorRow[] = [];
 
   if (targetSensorId) {
-    const single = db
-      .prepare(
-        `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
-         FROM iot_sensors s
-         JOIN location_data l ON l.location_id = s.location_id
-         WHERE s.sensor_id = ?`
-      )
-      .get(targetSensorId) as (typeof sensors)[number] | undefined;
+    const single = await db.get<SimSensorRow>(
+      `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
+       FROM iot_sensors s
+       JOIN location_data l ON l.location_id = s.location_id
+       WHERE s.sensor_id = ?`,
+      targetSensorId
+    );
 
     if (!single) {
       throw new IoTServiceError(404, 'UNKNOWN_SENSOR', 'Selected sensor does not exist.');
@@ -792,15 +801,13 @@ export function generateSimulatedTelemetry(
     }
     sensors = [single];
   } else {
-    sensors = db
-      .prepare(
-        `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
-         FROM iot_sensors s
-         JOIN location_data l ON l.location_id = s.location_id
-         WHERE s.source_type = 'simulated_iot' AND s.sensor_status != 'offline'
-         ORDER BY s.sensor_id ASC`
-      )
-      .all() as unknown as typeof sensors;
+    sensors = await db.all<SimSensorRow>(
+      `SELECT s.sensor_id, s.sensor_type, s.source_type, s.sensor_status, l.area_name
+       FROM iot_sensors s
+       JOIN location_data l ON l.location_id = s.location_id
+       WHERE s.source_type = 'simulated_iot' AND s.sensor_status != 'offline'
+       ORDER BY s.sensor_id ASC`
+    );
 
     if (sensors.length === 0) {
       throw new IoTServiceError(
@@ -814,18 +821,17 @@ export function generateSimulatedTelemetry(
   const generated: SensorReadingDto[] = [];
   const baseMs = Date.now();
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    sensors.forEach((sensor, index) => {
+  await db.transaction(async (tx) => {
+    for (let index = 0; index < sensors.length; index += 1) {
+      const sensor = sensors[index];
       const sample = buildSimulatedMeasurement(sensor.sensor_type);
       const readingId = `sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const receivedAt = new Date(baseMs + index).toISOString();
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO incoming_sensor_data (
            reading_id, sensor_id, report_id, data_type, value, unit, received_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         readingId,
         sensor.sensor_id,
         targetReportId,
@@ -838,7 +844,7 @@ export function generateSimulatedTelemetry(
       if (linkedReportInfo) {
         const level = classifyHazardSensorLevel(sensor.sensor_type, sample.value);
         if (level !== 'normal') {
-          dispatchAlertsForReport(db, {
+          await dispatchAlertsForReport(tx, {
             reportId: linkedReportInfo.report_id,
             areaName: linkedReportInfo.area_name,
             title: linkedReportInfo.title,
@@ -867,21 +873,17 @@ export function generateSimulatedTelemetry(
         telemetry_origin: 'SIMULATED',
         area_name: sensor.area_name,
       });
-    });
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+    }
+  });
 
   return generated;
 }
 
-export function listSensorReadings(
-  db: DatabaseSync,
+export async function listSensorReadings(
+  db: AppDatabase,
   actor: PublicUserAccount,
   options?: { sensor_id?: string; limit?: number }
-): SensorReadingDto[] {
+): Promise<SensorReadingDto[]> {
   if (!IOT_READ_ROLES.includes(actor.role)) {
     throw new IoTServiceError(403, 'FORBIDDEN_ROLE', 'Not authorized to view sensor readings.');
   }
@@ -890,61 +892,51 @@ export function listSensorReadings(
   const limit = Math.min(200, Math.max(1, Number.isFinite(limitRaw) ? limitRaw : 50));
   const sensorFilter = options?.sensor_id?.trim() ?? '';
 
+  type RawReadingRow = {
+    reading_id: string;
+    sensor_id: string;
+    report_id: string | null;
+    data_type: string;
+    value: number;
+    unit: string;
+    received_at: string;
+    sensor_type: SensorTypeValue;
+    source_type: SensorSourceTypeValue;
+    area_name: string;
+  };
+
   const rows = sensorFilter
-    ? (db
-        .prepare(
-          `SELECT
-             d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
-             s.sensor_type, s.source_type, l.area_name
-           FROM incoming_sensor_data d
-           JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-           JOIN location_data l ON l.location_id = s.location_id
-           WHERE d.sensor_id = ?
-           ORDER BY d.received_at DESC, d.rowid DESC
-           LIMIT ?`
-        )
-        .all(sensorFilter, limit) as unknown as Array<{
-        reading_id: string;
-        sensor_id: string;
-        report_id: string | null;
-        data_type: string;
-        value: number;
-        unit: string;
-        received_at: string;
-        sensor_type: SensorTypeValue;
-        source_type: SensorSourceTypeValue;
-        area_name: string;
-      }>)
-    : (db
-        .prepare(
-          `SELECT
-             d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
-             s.sensor_type, s.source_type, l.area_name
-           FROM incoming_sensor_data d
-           JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-           JOIN location_data l ON l.location_id = s.location_id
-           ORDER BY d.received_at DESC, d.rowid DESC
-           LIMIT ?`
-        )
-        .all(limit) as unknown as Array<{
-        reading_id: string;
-        sensor_id: string;
-        report_id: string | null;
-        data_type: string;
-        value: number;
-        unit: string;
-        received_at: string;
-        sensor_type: SensorTypeValue;
-        source_type: SensorSourceTypeValue;
-        area_name: string;
-      }>);
+    ? await db.all<RawReadingRow>(
+        `SELECT
+           d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
+           s.sensor_type, s.source_type, l.area_name
+         FROM incoming_sensor_data d
+         JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+         JOIN location_data l ON l.location_id = s.location_id
+         WHERE d.sensor_id = ?
+         ORDER BY d.received_at DESC, d.reading_id DESC
+         LIMIT ?`,
+        sensorFilter,
+        limit
+      )
+    : await db.all<RawReadingRow>(
+        `SELECT
+           d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
+           s.sensor_type, s.source_type, l.area_name
+         FROM incoming_sensor_data d
+         JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+         JOIN location_data l ON l.location_id = s.location_id
+         ORDER BY d.received_at DESC, d.reading_id DESC
+         LIMIT ?`,
+        limit
+      );
 
   return rows.map((row) => ({
     reading_id: row.reading_id,
     sensor_id: row.sensor_id,
     report_id: row.report_id,
     data_type: row.data_type,
-    value: row.value,
+    value: Number(row.value),
     unit: row.unit,
     received_at: row.received_at,
     sensor_type: row.sensor_type,

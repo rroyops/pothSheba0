@@ -29,10 +29,10 @@ async function startIsolatedAuthServer() {
   process.env.DATABASE_PATH = path.join(tempDir, 'auth-test.sqlite');
   process.env.SESSION_SECRET = 'pothsheba_test_session_secret_0123456789';
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -49,7 +49,7 @@ async function startIsolatedAuthServer() {
     dbPath: process.env.DATABASE_PATH,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevSecret === undefined) delete process.env.SESSION_SECRET;
@@ -193,12 +193,13 @@ test('FR1-FR3 authentication, session lifecycle, password storage, and 6-role RB
     assert.equal(citizenBody.user.role, 'citizen');
     assert.equal('password_hash' in citizenBody.user, false);
 
-    // Verify SQLite actually hashed the password
+    // Verify DB actually hashed the password
     const checkDb = createDatabaseConnection(env.dbPath);
-    const rawRow = checkDb
-      .prepare(`SELECT password_hash FROM user_accounts WHERE email = ?`)
-      .get('citizen@pothsheba.bd') as { password_hash: string };
-    checkDb.close();
+    const rawRow = (await checkDb.get<{ password_hash: string }>(
+      `SELECT password_hash FROM user_accounts WHERE email = ?`,
+      'citizen@pothsheba.bd'
+    ))!;
+    await checkDb.close();
     assert.ok(rawRow.password_hash.startsWith('scrypt$'));
     assert.notEqual(rawRow.password_hash, 'CitizenPass!1');
 

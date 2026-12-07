@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Request, Response } from 'express';
 import { getServerConfig } from '../config/env.ts';
+import type { AppDatabase } from '../db/types.ts';
 import { ALL_SRS_ROLES, type SrsRoleValue } from '../validation/validators.ts';
 
 export const SESSION_COOKIE_NAME = 'pothsheba_sid';
@@ -15,68 +14,8 @@ export interface SessionPayload {
   exp: number;
 }
 
-// Track explicitly logged-out/rotated session IDs until expiration, keyed by database store path
-const revocationStores = new Map<string, Map<string, number>>();
-
-function getRevocationStoreKey(databasePath: string): string {
-  if (databasePath === ':memory:') {
-    return ':memory:';
-  }
-  return `${databasePath}.revoked-sessions.json`;
-}
-
-function getRevokedSessionMap(databasePath: string, nowSeconds: number): Map<string, number> {
-  const storeKey = getRevocationStoreKey(databasePath);
-  let store = revocationStores.get(storeKey);
-
-  if (!store) {
-    store = new Map<string, number>();
-    if (storeKey !== ':memory:' && fs.existsSync(storeKey)) {
-      try {
-        const raw = fs.readFileSync(storeKey, 'utf8');
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if (parsed && typeof parsed === 'object') {
-          for (const [sid, exp] of Object.entries(parsed)) {
-            if (typeof sid === 'string' && typeof exp === 'number' && Number.isFinite(exp) && exp > nowSeconds) {
-              store.set(sid, exp);
-            }
-          }
-        }
-      } catch {
-        // Ignore malformed sidecar file and start with a clean map
-      }
-    }
-    revocationStores.set(storeKey, store);
-  }
-
-  let pruned = false;
-  for (const [sid, exp] of store.entries()) {
-    if (exp <= nowSeconds) {
-      store.delete(sid);
-      pruned = true;
-    }
-  }
-  if (pruned && storeKey !== ':memory:') {
-    persistRevocationMap(storeKey, store);
-  }
-
-  return store;
-}
-
-function persistRevocationMap(storeKey: string, store: Map<string, number>): void {
-  if (storeKey === ':memory:') {
-    return;
-  }
-  const dir = path.dirname(storeKey);
-  fs.mkdirSync(dir, { recursive: true });
-  const serialized = JSON.stringify(Object.fromEntries(store.entries()));
-  const tempPath = `${storeKey}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tempPath, storeKey);
-}
-
 export function resetSessionRevocationCacheForTests(): void {
-  revocationStores.clear();
+  // Session revocations are now persisted directly in the database `revoked_sessions` table.
 }
 
 function signPayload(encodedPayload: string, secret: string): string {
@@ -158,7 +97,10 @@ function parseAndVerifySignedPayload(
   }
 }
 
-export function verifySessionToken(token: string | undefined): SessionPayload | null {
+export async function verifySessionToken(
+  db: AppDatabase,
+  token: string | undefined
+): Promise<SessionPayload | null> {
   const config = getServerConfig();
   const nowSeconds = Math.floor(Date.now() / 1000);
   const payload = parseAndVerifySignedPayload(token, config.sessionSecret, nowSeconds);
@@ -166,15 +108,22 @@ export function verifySessionToken(token: string | undefined): SessionPayload | 
     return null;
   }
 
-  const revokedMap = getRevokedSessionMap(config.databasePath, nowSeconds);
-  if (revokedMap.has(payload.sid)) {
+  const revokedRow = await db.get<{ sid: string }>(
+    `SELECT sid FROM revoked_sessions WHERE sid = ? AND expires_at > ?`,
+    payload.sid,
+    nowSeconds
+  );
+  if (revokedRow) {
     return null;
   }
 
   return payload;
 }
 
-export function revokeSessionToken(token: string | undefined): void {
+export async function revokeSessionToken(
+  db: AppDatabase,
+  token: string | undefined
+): Promise<void> {
   const config = getServerConfig();
   const nowSeconds = Math.floor(Date.now() / 1000);
   const payload = parseAndVerifySignedPayload(token, config.sessionSecret, nowSeconds);
@@ -182,12 +131,17 @@ export function revokeSessionToken(token: string | undefined): void {
     return;
   }
 
-  const storeKey = getRevocationStoreKey(config.databasePath);
-  const revokedMap = getRevokedSessionMap(config.databasePath, nowSeconds);
-  if (!revokedMap.has(payload.sid)) {
-    revokedMap.set(payload.sid, payload.exp);
-    persistRevocationMap(storeKey, revokedMap);
-  }
+  await db.run(
+    `INSERT INTO revoked_sessions (sid, expires_at, revoked_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT (sid) DO NOTHING`,
+    payload.sid,
+    payload.exp,
+    new Date().toISOString()
+  );
+
+  // Opportunistic cleanup of expired revocation records
+  await db.run(`DELETE FROM revoked_sessions WHERE expires_at <= ?`, nowSeconds);
 }
 
 export function parseCookieHeader(cookieHeader: string | undefined, name: string): string | undefined {

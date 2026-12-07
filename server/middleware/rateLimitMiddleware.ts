@@ -1,4 +1,5 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { ensureDatabaseReady } from '../db/connection.ts';
 
 export interface RateLimitRule {
   max: number;
@@ -75,22 +76,48 @@ export function resolveRateLimitConfig(overrides?: RateLimitConfigOverrides): Ra
 }
 
 function resolveClientIdentifier(req: Request, keyByUser: boolean): string {
-  const ip = req.socket?.remoteAddress || req.ip || 'unknown';
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
   if (keyByUser && req.authUser?.user_id) {
     return `user:${req.authUser.user_id}`;
   }
   return `ip:${ip}`;
 }
 
+async function incrementBucketInDb(
+  key: string,
+  now: number,
+  windowMs: number
+): Promise<CounterEntry> {
+  const db = await ensureDatabaseReady();
+  const nextReset = now + windowMs;
+  const row = await db.get<{ count: number; reset_at: number }>(
+    `INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+     VALUES (?, 1, ?)
+     ON CONFLICT (bucket_key) DO UPDATE SET
+       count = CASE WHEN rate_limit_buckets.reset_at <= ? THEN 1 ELSE rate_limit_buckets.count + 1 END,
+       reset_at = CASE WHEN rate_limit_buckets.reset_at <= ? THEN ? ELSE rate_limit_buckets.reset_at END
+     RETURNING count, reset_at`,
+    key,
+    nextReset,
+    now,
+    now,
+    nextReset
+  );
+
+  return {
+    count: Number(row?.count ?? 1),
+    resetAt: Number(row?.reset_at ?? nextReset),
+  };
+}
+
 function createWindowLimiter(
   scope: string,
   rule: RateLimitRule,
-  options: { keyByUser: boolean }
+  options: { keyByUser: boolean; useDb: boolean }
 ): RequestHandler {
   const buckets = new Map<string, CounterEntry>();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const now = Date.now();
+  const incrementMemory = (key: string, now: number): CounterEntry => {
     if (buckets.size > 1000) {
       for (const [k, entry] of buckets.entries()) {
         if (entry.resetAt <= now) {
@@ -98,15 +125,30 @@ function createWindowLimiter(
         }
       }
     }
-
-    const key = `${scope}:${resolveClientIdentifier(req, options.keyByUser)}`;
     let entry = buckets.get(key);
     if (!entry || entry.resetAt <= now) {
       entry = { count: 0, resetAt: now + rule.windowMs };
       buckets.set(key, entry);
     }
-
     entry.count += 1;
+    return entry;
+  };
+
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const now = Date.now();
+    const key = `${scope}:${resolveClientIdentifier(req, options.keyByUser)}`;
+
+    let entry: CounterEntry;
+    if (options.useDb) {
+      try {
+        entry = await incrementBucketInDb(key, now, rule.windowMs);
+      } catch {
+        entry = incrementMemory(key, now);
+      }
+    } else {
+      entry = incrementMemory(key, now);
+    }
+
     const remaining = Math.max(0, rule.max - entry.count);
     res.setHeader('X-RateLimit-Limit', String(rule.max));
     res.setHeader('X-RateLimit-Remaining', String(remaining));
@@ -129,11 +171,12 @@ function createWindowLimiter(
 
 export function createRateLimiters(overrides?: RateLimitConfigOverrides): RateLimiterSet {
   const cfg = resolveRateLimitConfig(overrides);
+  const useDb = overrides === undefined;
   return {
-    login: createWindowLimiter('auth_login', cfg.login, { keyByUser: false }),
-    signup: createWindowLimiter('auth_signup', cfg.signup, { keyByUser: false }),
-    passwordOps: createWindowLimiter('auth_password_ops', cfg.passwordOps, { keyByUser: false }),
-    ai: createWindowLimiter('ai_analyze', cfg.ai, { keyByUser: true }),
-    iot: createWindowLimiter('iot_ingest', cfg.iot, { keyByUser: true }),
+    login: createWindowLimiter('auth_login', cfg.login, { keyByUser: false, useDb }),
+    signup: createWindowLimiter('auth_signup', cfg.signup, { keyByUser: false, useDb }),
+    passwordOps: createWindowLimiter('auth_password_ops', cfg.passwordOps, { keyByUser: false, useDb }),
+    ai: createWindowLimiter('ai_analyze', cfg.ai, { keyByUser: true, useDb }),
+    iot: createWindowLimiter('iot_ingest', cfg.iot, { keyByUser: true, useDb }),
   };
 }

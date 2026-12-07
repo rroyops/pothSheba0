@@ -1,8 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../db/types.ts';
 import type { SrsRoleValue } from '../validation/validators.ts';
 
 export type GovernanceActionType =
@@ -39,7 +37,6 @@ export interface GovernanceAuditEntry {
 }
 
 const requestContextStorage = new AsyncLocalStorage<{ correlationId: string }>();
-const memoryAuditStore = new WeakMap<DatabaseSync, GovernanceAuditEntry[]>();
 
 export function runWithCorrelationContext<T>(correlationId: string, fn: () => T): T {
   return requestContextStorage.run({ correlationId }, fn);
@@ -58,25 +55,8 @@ export function sanitizeAuditSummary(raw: string): string {
     .slice(0, 400);
 }
 
-function resolveGovernanceLogPath(db: DatabaseSync): string | null {
-  try {
-    const rows = db.prepare('PRAGMA database_list;').all() as Array<{
-      seq: number;
-      name: string;
-      file: string;
-    }>;
-    const mainDb = rows.find((r) => r.name === 'main');
-    if (!mainDb || !mainDb.file || mainDb.file.trim() === '') {
-      return null;
-    }
-    return `${mainDb.file}.governance-audit.jsonl`;
-  } catch {
-    return null;
-  }
-}
-
-export function appendGovernanceAuditLog(
-  db: DatabaseSync,
+export async function appendGovernanceAuditLog(
+  db: AppDatabase,
   input: {
     actor_id: string;
     actor_name: string;
@@ -88,7 +68,7 @@ export function appendGovernanceAuditLog(
     correlation_id?: string | null;
     timestamp?: string;
   }
-): GovernanceAuditEntry {
+): Promise<GovernanceAuditEntry> {
   const entry: GovernanceAuditEntry = {
     audit_id: `gov_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
     timestamp: input.timestamp ?? new Date().toISOString(),
@@ -102,54 +82,38 @@ export function appendGovernanceAuditLog(
     correlation_id: input.correlation_id ?? getCurrentCorrelationId(),
   };
 
-  const logPath = resolveGovernanceLogPath(db);
-  if (!logPath) {
-    const existing = memoryAuditStore.get(db) ?? [];
-    existing.push(entry);
-    memoryAuditStore.set(db, existing);
-    return entry;
-  }
+  await db.run(
+    `INSERT INTO governance_audit_logs (
+       audit_id, timestamp, actor_id, actor_name, actor_role,
+       action_type, target_entity_type, target_entity_id, summary, correlation_id
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    entry.audit_id,
+    entry.timestamp,
+    entry.actor_id,
+    entry.actor_name,
+    entry.actor_role,
+    entry.action_type,
+    entry.target_entity_type,
+    entry.target_entity_id,
+    entry.summary,
+    entry.correlation_id
+  );
 
-  fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
   return entry;
 }
 
-export function readGovernanceAuditEntries(db: DatabaseSync): GovernanceAuditEntry[] {
-  const logPath = resolveGovernanceLogPath(db);
-  if (!logPath) {
-    return [...(memoryAuditStore.get(db) ?? [])].reverse();
-  }
-
-  if (!fs.existsSync(logPath)) {
-    return [];
-  }
-
-  const content = fs.readFileSync(logPath, 'utf8');
-  if (!content.trim()) {
-    return [];
-  }
-
-  const entries: GovernanceAuditEntry[] = [];
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = JSON.parse(trimmed) as GovernanceAuditEntry;
-      if (parsed && typeof parsed.audit_id === 'string' && typeof parsed.action_type === 'string') {
-        entries.push(parsed);
-      }
-    } catch {
-      // Ignore any malformed trailing line safely without deleting prior records
-    }
-  }
-
-  return entries.reverse();
+export async function readGovernanceAuditEntries(db: AppDatabase): Promise<GovernanceAuditEntry[]> {
+  return db.all<GovernanceAuditEntry>(
+    `SELECT audit_id, timestamp, actor_id, actor_name, actor_role,
+            action_type, target_entity_type, target_entity_id, summary, correlation_id
+     FROM governance_audit_logs
+     ORDER BY timestamp DESC, audit_id DESC`
+  );
 }
 
-export function countGovernanceAuditEntries(db: DatabaseSync): number {
-  return readGovernanceAuditEntries(db).length;
+export async function countGovernanceAuditEntries(db: AppDatabase): Promise<number> {
+  const row = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM governance_audit_logs`
+  );
+  return Number(row?.cnt ?? 0);
 }

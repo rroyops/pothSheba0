@@ -15,21 +15,23 @@ import {
   validateSensorReadingPayload,
 } from '../validation/validators.ts';
 
-test('database migration creates all 12 SRS ERD tables and enforces normalized ProblemReport/AIAnalysisRecord schema', () => {
+test('database migration creates all 12 SRS ERD tables and enforces normalized ProblemReport/AIAnalysisRecord schema', async () => {
   const db = createDatabaseConnection(':memory:');
   try {
-    const result = runMigrations(db);
-    assert.equal(result.currentVersion, 3);
-    assert.deepEqual(result.tables.sort(), [...SRS_ERD_TABLE_NAMES].sort());
-    const catCount = db.prepare(`SELECT COUNT(*) AS cnt FROM categories`).get() as { cnt: number };
+    const result = await runMigrations(db);
+    assert.equal(result.currentVersion, 4);
+    for (const srsTable of SRS_ERD_TABLE_NAMES) {
+      assert.equal(result.tables.includes(srsTable), true, `Missing SRS table ${srsTable}`);
+    }
+    const catCount = (await db.get<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM categories`))!;
     assert.equal(catCount.cnt, 4);
 
-    const health = getDatabaseHealth(db);
+    const health = await getDatabaseHealth(db);
     assert.equal(health.connected, true);
     assert.equal(health.foreignKeysEnabled, true);
     assert.equal(health.missingTables.length, 0);
 
-    const inspection = getSchemaInspection(db);
+    const inspection = await getSchemaInspection(db);
     const problemReportTable = inspection.tables.find((t) => t.name === 'problem_reports');
     const aiTable = inspection.tables.find((t) => t.name === 'ai_analysis_records');
     assert.ok(problemReportTable);
@@ -43,76 +45,110 @@ test('database migration creates all 12 SRS ERD tables and enforces normalized P
     assert.equal(aiCols.includes('severity_level'), true);
     assert.equal(aiCols.includes('priority_score'), true);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('SQLite file persistence writes and reads across reopened connections with foreign key constraints enforced', () => {
+test('SQLite file persistence writes and reads across reopened connections with foreign key constraints enforced', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pothsheba-db-test-'));
   const dbFile = path.join(tempDir, 'test.sqlite');
 
   try {
     const db1 = createDatabaseConnection(dbFile);
-    runMigrations(db1);
+    await runMigrations(db1);
 
-    db1
-      .prepare(
-        `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run('u1', 'Test Citizen', 'citizen@test.bd', '+8801700000000', 'scrypt$salt$hash', 'citizen', 'active', '2026-12-03T10:00:00Z');
+    await db1.run(
+      `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      'u1',
+      'Test Citizen',
+      'citizen@test.bd',
+      '+8801700000000',
+      'scrypt$salt$hash',
+      'citizen',
+      'active',
+      '2026-12-03T10:00:00Z'
+    );
 
-    db1
-      .prepare(`INSERT OR IGNORE INTO categories (category_id, category_name, description) VALUES (?, ?, ?)`)
-      .run('cat_pothole', 'Pothole', 'Road surface damage');
+    await db1.run(
+      `INSERT INTO categories (category_id, category_name, description) VALUES (?, ?, ?) ON CONFLICT (category_id) DO NOTHING`,
+      'cat_pothole',
+      'Pothole',
+      'Road surface damage'
+    );
 
-    db1
-      .prepare(
-        `INSERT INTO location_data (location_id, latitude, longitude, address, area_name) VALUES (?, ?, ?, ?, ?)`
-      )
-      .run('loc1', 23.8069, 90.3687, 'Mirpur 10 Circle', 'Mirpur, Dhaka');
+    await db1.run(
+      `INSERT INTO location_data (location_id, latitude, longitude, address, area_name) VALUES (?, ?, ?, ?, ?)`,
+      'loc1',
+      23.8069,
+      90.3687,
+      'Mirpur 10 Circle',
+      'Mirpur, Dhaka'
+    );
 
-    db1
-      .prepare(
-        `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run('rep1', 'u1', 'cat_pothole', 'loc1', 'Broken road segment', 'Deep pothole near bus stop', 'submitted', '2026-12-03T10:05:00Z');
+    await db1.run(
+      `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      'rep1',
+      'u1',
+      'cat_pothole',
+      'loc1',
+      'Broken road segment',
+      'Deep pothole near bus stop',
+      'submitted',
+      '2026-12-03T10:05:00Z'
+    );
 
-    db1
-      .prepare(
-        `INSERT INTO ai_analysis_records (analysis_id, report_id, reading_id, detected_problem, severity_level, priority_score, confidence_score, analyzed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run('ai1', 'rep1', null, 'Deep Pothole', 'high', 85, 0.92, '2026-12-03T10:06:00Z');
+    await db1.run(
+      `INSERT INTO ai_analysis_records (analysis_id, report_id, reading_id, detected_problem, severity_level, priority_score, confidence_score, analyzed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      'ai1',
+      'rep1',
+      null,
+      'Deep Pothole',
+      'high',
+      85,
+      0.92,
+      '2026-12-03T10:06:00Z'
+    );
 
     // Foreign key constraint must reject an orphan ProblemReport referencing a non-existent user_id
-    assert.throws(() => {
-      db1
-        .prepare(
-          `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run('rep_orphan', 'missing_user', 'cat_pothole', 'loc1', 'Orphan', 'Should fail FK check', 'submitted', '2026-12-03T10:07:00Z');
+    await assert.rejects(async () => {
+      await db1.run(
+        `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        'rep_orphan',
+        'missing_user',
+        'cat_pothole',
+        'loc1',
+        'Orphan',
+        'Should fail FK check',
+        'submitted',
+        '2026-12-03T10:07:00Z'
+      );
     });
 
-    db1.close();
+    await db1.close();
 
     // Reopen the SQLite file to verify persistence on disk
     const db2 = createDatabaseConnection(dbFile);
-    const joined = db2
-      .prepare(
-        `SELECT r.report_id, r.title, a.severity_level, a.priority_score
-         FROM problem_reports r
-         JOIN ai_analysis_records a ON a.report_id = r.report_id
-         WHERE r.report_id = ?`
-      )
-      .get('rep1') as { report_id: string; title: string; severity_level: string; priority_score: number };
+    const joined = (await db2.get<{
+      report_id: string;
+      title: string;
+      severity_level: string;
+      priority_score: number;
+    }>(
+      `SELECT r.report_id, r.title, a.severity_level, a.priority_score
+       FROM problem_reports r
+       JOIN ai_analysis_records a ON a.report_id = r.report_id
+       WHERE r.report_id = ?`,
+      'rep1'
+    ))!;
 
     assert.equal(joined.report_id, 'rep1');
     assert.equal(joined.severity_level, 'high');
     assert.equal(joined.priority_score, 85);
-    db2.close();
+    await db2.close();
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -158,10 +194,10 @@ test('Express /api/health and /api/foundation endpoints respond with real DB and
   const prevDbPath = process.env.DATABASE_PATH;
   process.env.DATABASE_PATH = path.join(tempDir, 'api-test.sqlite');
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -201,7 +237,7 @@ test('Express /api/health and /api/foundation endpoints respond with real DB and
     assert.equal(coordBody.withinBangladesh, true);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     if (prevDbPath === undefined) {
       delete process.env.DATABASE_PATH;
     } else {

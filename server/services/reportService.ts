@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import type { DatabaseSync } from 'node:sqlite';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
+import { isReportStatusTransitionPermitted } from '../../shared/workflow.ts';
 import type { BilingualText } from '../../src/types/domain.ts';
+import type { AppDatabase } from '../db/types.ts';
 import {
   deleteStoredFilesQuietly,
-  resolveEvidenceFilePath,
+  extractEvidenceDownloadName,
+  readStoredEvidenceBuffer,
   saveValidatedEvidenceFile,
   validateEvidenceBuffer,
 } from '../security/uploadStorage.ts';
@@ -16,13 +17,12 @@ import {
   type ReportStatusValue,
   type SrsRoleValue,
 } from '../validation/validators.ts';
-import type { PublicUserAccount } from './authService.ts';
 import {
   dispatchAlertsForReport,
   dispatchWorkflowAlerts,
   type AlertTypeValue,
 } from './alertService.ts';
-import { isReportStatusTransitionPermitted } from '../../shared/workflow.ts';
+import type { PublicUserAccount } from './authService.ts';
 
 export class ReportServiceError extends Error {
   status: number;
@@ -121,14 +121,15 @@ function escapeSqlLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, '\\$&');
 }
 
-function generateUniqueReportId(db: DatabaseSync, isoTimestamp: string): string {
+async function generateUniqueReportId(db: AppDatabase, isoTimestamp: string): Promise<string> {
   const year = isoTimestamp.slice(0, 4);
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
     const candidate = `PS-${year}-${suffix}`;
-    const existing = db
-      .prepare(`SELECT 1 AS ok FROM problem_reports WHERE report_id = ?`)
-      .get(candidate) as { ok: number } | undefined;
+    const existing = await db.get<{ ok: number }>(
+      `SELECT 1 AS ok FROM problem_reports WHERE report_id = ?`,
+      candidate
+    );
     if (!existing) {
       return candidate;
     }
@@ -149,10 +150,12 @@ function categoryRowToDto(row: {
   };
 }
 
-export function listCategories(db: DatabaseSync): CategoryRecordDto[] {
-  const rows = db
-    .prepare(`SELECT category_id, category_name, description FROM categories ORDER BY category_id ASC`)
-    .all() as Array<{ category_id: string; category_name: string; description: string }>;
+export async function listCategories(db: AppDatabase): Promise<CategoryRecordDto[]> {
+  const rows = await db.all<{
+    category_id: string;
+    category_name: string;
+    description: string;
+  }>(`SELECT category_id, category_name, description FROM categories ORDER BY category_id ASC`);
   return rows.map(categoryRowToDto);
 }
 
@@ -177,8 +180,8 @@ function validateEvidenceBatch(files: UploadedEvidenceInput[]): void {
   }
 }
 
-export function createReportWithEvidence(
-  db: DatabaseSync,
+export async function createReportWithEvidence(
+  db: AppDatabase,
   uploadsDir: string,
   actor: PublicUserAccount,
   input: {
@@ -191,7 +194,7 @@ export function createReportWithEvidence(
     area_name: unknown;
   },
   files: UploadedEvidenceInput[]
-): ReportDetailDto {
+): Promise<ReportDetailDto> {
   if (!REPORT_SUBMITTER_ROLES.includes(actor.role)) {
     throw new ReportServiceError(
       403,
@@ -230,9 +233,11 @@ export function createReportWithEvidence(
   validateEvidenceBatch(files);
 
   const categoryId = String(input.category_id).trim();
-  const categoryRow = db
-    .prepare(`SELECT category_id, category_name, description FROM categories WHERE category_id = ?`)
-    .get(categoryId) as { category_id: string; category_name: string; description: string } | undefined;
+  const categoryRow = await db.get<{
+    category_id: string;
+    category_name: string;
+    description: string;
+  }>(`SELECT category_id, category_name, description FROM categories WHERE category_id = ?`, categoryId);
 
   if (!categoryRow) {
     throw new ReportServiceError(400, 'UNKNOWN_CATEGORY_ID', 'Selected category does not exist.');
@@ -248,69 +253,87 @@ export function createReportWithEvidence(
 
   const writtenFiles: string[] = [];
 
-  db.exec('BEGIN IMMEDIATE;');
   try {
-    const reportId = generateUniqueReportId(db, submittedAt);
+    const { reportId, evidenceItems } = await db.transaction(async (tx) => {
+      const nextReportId = await generateUniqueReportId(tx, submittedAt);
 
-    db.prepare(
-      `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(locationId, latNum, lngNum, address, areaName);
+      await tx.run(
+        `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
+         VALUES (?, ?, ?, ?, ?)`,
+        locationId,
+        latNum,
+        lngNum,
+        address,
+        areaName
+      );
 
-    db.prepare(
-      `INSERT INTO problem_reports (
-         report_id, user_id, category_id, location_id, title, description, current_status, submitted_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?)`
-    ).run(reportId, actor.user_id, categoryId, locationId, title, description, submittedAt);
+      await tx.run(
+        `INSERT INTO problem_reports (
+           report_id, user_id, category_id, location_id, title, description, current_status, submitted_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?)`,
+        nextReportId,
+        actor.user_id,
+        categoryId,
+        locationId,
+        title,
+        description,
+        submittedAt
+      );
 
-    db.prepare(
-      `INSERT INTO report_history (
-         history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-       ) VALUES (?, ?, ?, NULL, 'submitted', ?, ?)`
-    ).run(
-      historyId,
-      reportId,
-      actor.user_id,
-      `Report submitted (${actor.role})`,
-      submittedAt
-    );
+      await tx.run(
+        `INSERT INTO report_history (
+           history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
+         ) VALUES (?, ?, ?, NULL, 'submitted', ?, ?)`,
+        historyId,
+        nextReportId,
+        actor.user_id,
+        `Report submitted (${actor.role})`,
+        submittedAt
+      );
 
-    const evidenceItems: SupportingEvidenceDto[] = [];
-    for (const file of files) {
-      const safeFileName = saveValidatedEvidenceFile(uploadsDir, file.mimetype, file.buffer);
-      writtenFiles.push(safeFileName);
-      const evidenceId = `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      const uploadedAt = new Date().toISOString();
+      const savedEvidence: SupportingEvidenceDto[] = [];
+      for (const file of files) {
+        const storedPathOrUrl = await saveValidatedEvidenceFile(uploadsDir, file.mimetype, file.buffer);
+        writtenFiles.push(storedPathOrUrl);
+        const evidenceId = `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const uploadedAt = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO supporting_evidence (
-           evidence_id, report_id, uploaded_by, file_path, file_type, uploaded_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(evidenceId, reportId, actor.user_id, safeFileName, file.mimetype.trim().toLowerCase(), uploadedAt);
+        await tx.run(
+          `INSERT INTO supporting_evidence (
+             evidence_id, report_id, uploaded_by, file_path, file_type, uploaded_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+          evidenceId,
+          nextReportId,
+          actor.user_id,
+          storedPathOrUrl,
+          file.mimetype.trim().toLowerCase(),
+          uploadedAt
+        );
 
-      evidenceItems.push({
-        evidence_id: evidenceId,
-        report_id: reportId,
-        uploaded_by: actor.user_id,
-        file_type: file.mimetype.trim().toLowerCase(),
-        uploaded_at: uploadedAt,
+        savedEvidence.push({
+          evidence_id: evidenceId,
+          report_id: nextReportId,
+          uploaded_by: actor.user_id,
+          file_type: file.mimetype.trim().toLowerCase(),
+          uploaded_at: uploadedAt,
+        });
+      }
+
+      const alertTypes: AlertTypeValue[] = ['new_issue'];
+      if (categoryId === 'cat_waterlogging') {
+        alertTypes.push('waterlogging_warning');
+      } else if (categoryId === 'cat_hazard') {
+        alertTypes.push('hazard_zone');
+      }
+      await dispatchAlertsForReport(tx, {
+        reportId: nextReportId,
+        areaName,
+        title,
+        alertTypes,
       });
-    }
 
-    const alertTypes: AlertTypeValue[] = ['new_issue'];
-    if (categoryId === 'cat_waterlogging') {
-      alertTypes.push('waterlogging_warning');
-    } else if (categoryId === 'cat_hazard') {
-      alertTypes.push('hazard_zone');
-    }
-    dispatchAlertsForReport(db, {
-      reportId,
-      areaName,
-      title,
-      alertTypes,
+      return { reportId: nextReportId, evidenceItems: savedEvidence };
     });
-
-    db.exec('COMMIT;');
 
     const catDto = categoryRowToDto(categoryRow);
     return {
@@ -350,8 +373,7 @@ export function createReportWithEvidence(
       ],
     };
   } catch (err) {
-    db.exec('ROLLBACK;');
-    deleteStoredFilesQuietly(uploadsDir, writtenFiles);
+    await deleteStoredFilesQuietly(uploadsDir, writtenFiles);
     throw err;
   }
 }
@@ -393,8 +415,8 @@ function mapRawReportSummary(row: RawReportJoinRow): ReportSummaryDto {
     submitted_at: row.submitted_at,
     location: {
       location_id: row.location_id,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
       address: row.address,
       area_name: row.area_name,
     },
@@ -403,7 +425,7 @@ function mapRawReportSummary(row: RawReportJoinRow): ReportSummaryDto {
       full_name: row.reporter_name,
       role: row.reporter_role,
     },
-    evidence_count: row.evidence_count,
+    evidence_count: Number(row.evidence_count),
   };
 }
 
@@ -415,11 +437,11 @@ function canTrackOwnReports(role: SrsRoleValue): boolean {
   return REPORT_SUBMITTER_ROLES.includes(role);
 }
 
-export function listAccessibleReports(
-  db: DatabaseSync,
+export async function listAccessibleReports(
+  db: AppDatabase,
   actor: PublicUserAccount,
   searchQuery?: string
-): ReportSummaryDto[] {
+): Promise<ReportSummaryDto[]> {
   if (!canTrackOwnReports(actor.role)) {
     throw new ReportServiceError(
       403,
@@ -454,43 +476,42 @@ export function listAccessibleReports(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const rows = db
-    .prepare(
-      `SELECT
-         r.report_id,
-         r.user_id,
-         r.category_id,
-         r.location_id,
-         r.title,
-         r.description,
-         r.current_status,
-         r.submitted_at,
-         l.latitude,
-         l.longitude,
-         l.address,
-         l.area_name,
-         c.category_name,
-         c.description AS category_description,
-         u.full_name AS reporter_name,
-         u.role AS reporter_role,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN user_accounts u ON u.user_id = r.user_id
-       ${whereClause}
-       ORDER BY r.submitted_at DESC`
-    )
-    .all(...params) as unknown as RawReportJoinRow[];
+  const rows = await db.all<RawReportJoinRow>(
+    `SELECT
+       r.report_id,
+       r.user_id,
+       r.category_id,
+       r.location_id,
+       r.title,
+       r.description,
+       r.current_status,
+       r.submitted_at,
+       l.latitude,
+       l.longitude,
+       l.address,
+       l.area_name,
+       c.category_name,
+       c.description AS category_description,
+       u.full_name AS reporter_name,
+       u.role AS reporter_role,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN user_accounts u ON u.user_id = r.user_id
+     ${whereClause}
+     ORDER BY r.submitted_at DESC, r.report_id DESC`,
+    ...params
+  );
 
   return rows.map(mapRawReportSummary);
 }
 
-export function getReportDetailById(
-  db: DatabaseSync,
+export async function getReportDetailById(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string
-): ReportDetailDto {
+): Promise<ReportDetailDto> {
   if (!canTrackOwnReports(actor.role)) {
     throw new ReportServiceError(
       403,
@@ -504,49 +525,47 @@ export function getReportDetailById(
     throw new ReportServiceError(400, 'INVALID_REPORT_ID', 'Report ID is required.');
   }
 
-  const row = db
-    .prepare(
-      `SELECT
-         r.report_id,
-         r.user_id,
-         r.category_id,
-         r.location_id,
-         r.title,
-         r.description,
-         r.current_status,
-         r.submitted_at,
-         l.latitude,
-         l.longitude,
-         l.address,
-         l.area_name,
-         c.category_name,
-         c.description AS category_description,
-         u.full_name AS reporter_name,
-         u.role AS reporter_role,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN user_accounts u ON u.user_id = r.user_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as RawReportJoinRow | undefined;
+  const row = await db.get<RawReportJoinRow>(
+    `SELECT
+       r.report_id,
+       r.user_id,
+       r.category_id,
+       r.location_id,
+       r.title,
+       r.description,
+       r.current_status,
+       r.submitted_at,
+       l.latitude,
+       l.longitude,
+       l.address,
+       l.area_name,
+       c.category_name,
+       c.description AS category_description,
+       u.full_name AS reporter_name,
+       u.role AS reporter_role,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN user_accounts u ON u.user_id = r.user_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!row) {
     throw new ReportServiceError(404, 'REPORT_NOT_FOUND', 'No report found with that Report ID.');
   }
 
   if (!canTrackAnyReport(actor.role) && row.user_id !== actor.user_id) {
-    const isAssignedMaintenance =
-      actor.role === 'maintenance_team' &&
-      Boolean(
-        db
-          .prepare(
-            `SELECT 1 AS ok FROM maintenance_assignments WHERE report_id = ? AND assigned_to = ? LIMIT 1`
+    const assigned =
+      actor.role === 'maintenance_team'
+        ? await db.get<{ ok: number }>(
+            `SELECT 1 AS ok FROM maintenance_assignments WHERE report_id = ? AND assigned_to = ? LIMIT 1`,
+            row.report_id,
+            actor.user_id
           )
-          .get(row.report_id, actor.user_id)
-      );
-    if (!isAssignedMaintenance) {
+        : undefined;
+    if (!assigned) {
       throw new ReportServiceError(
         403,
         'REPORT_ACCESS_DENIED',
@@ -555,33 +574,31 @@ export function getReportDetailById(
     }
   }
 
-  const evidence = db
-    .prepare(
-      `SELECT evidence_id, report_id, uploaded_by, file_type, uploaded_at
-       FROM supporting_evidence
-       WHERE report_id = ?
-       ORDER BY uploaded_at ASC, rowid ASC`
-    )
-    .all(row.report_id) as unknown as SupportingEvidenceDto[];
+  const evidence = await db.all<SupportingEvidenceDto>(
+    `SELECT evidence_id, report_id, uploaded_by, file_type, uploaded_at
+     FROM supporting_evidence
+     WHERE report_id = ?
+     ORDER BY uploaded_at ASC, evidence_id ASC`,
+    row.report_id
+  );
 
-  const history = db
-    .prepare(
-      `SELECT
-         h.history_id,
-         h.report_id,
-         h.changed_by,
-         u.full_name AS changed_by_name,
-         u.role AS changed_by_role,
-         h.previous_status,
-         h.new_status,
-         h.remarks,
-         h.changed_at
-       FROM report_history h
-       JOIN user_accounts u ON u.user_id = h.changed_by
-       WHERE h.report_id = ?
-       ORDER BY h.changed_at ASC, h.rowid ASC`
-    )
-    .all(row.report_id) as unknown as ReportHistoryDto[];
+  const history = await db.all<ReportHistoryDto>(
+    `SELECT
+       h.history_id,
+       h.report_id,
+       h.changed_by,
+       u.full_name AS changed_by_name,
+       u.role AS changed_by_role,
+       h.previous_status,
+       h.new_status,
+       h.remarks,
+       h.changed_at
+     FROM report_history h
+     JOIN user_accounts u ON u.user_id = h.changed_by
+     WHERE h.report_id = ?
+     ORDER BY h.changed_at ASC, h.history_id ASC`,
+    row.report_id
+  );
 
   return {
     ...mapRawReportSummary(row),
@@ -590,13 +607,13 @@ export function getReportDetailById(
   };
 }
 
-export function attachEvidenceToReport(
-  db: DatabaseSync,
+export async function attachEvidenceToReport(
+  db: AppDatabase,
   uploadsDir: string,
   actor: PublicUserAccount,
   reportIdRaw: string,
   files: UploadedEvidenceInput[]
-): SupportingEvidenceDto[] {
+): Promise<SupportingEvidenceDto[]> {
   if (!REPORT_SUBMITTER_ROLES.includes(actor.role)) {
     throw new ReportServiceError(403, 'FORBIDDEN_ROLE', 'Not authorized to upload evidence.');
   }
@@ -604,7 +621,7 @@ export function attachEvidenceToReport(
     throw new ReportServiceError(400, 'NO_FILES_PROVIDED', 'Attach at least one evidence file.');
   }
 
-  const detail = getReportDetailById(db, actor, reportIdRaw);
+  const detail = await getReportDetailById(db, actor, reportIdRaw);
   if (actor.role === 'traffic_safety' && detail.reporter.user_id !== actor.user_id) {
     throw new ReportServiceError(
       403,
@@ -624,88 +641,84 @@ export function attachEvidenceToReport(
   validateEvidenceBatch(files);
 
   const writtenFiles: string[] = [];
-  const inserted: SupportingEvidenceDto[] = [];
 
-  db.exec('BEGIN IMMEDIATE;');
   try {
-    for (const file of files) {
-      const safeFileName = saveValidatedEvidenceFile(uploadsDir, file.mimetype, file.buffer);
-      writtenFiles.push(safeFileName);
-      const evidenceId = `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      const uploadedAt = new Date().toISOString();
+    return await db.transaction(async (tx) => {
+      const inserted: SupportingEvidenceDto[] = [];
+      for (const file of files) {
+        const storedPathOrUrl = await saveValidatedEvidenceFile(uploadsDir, file.mimetype, file.buffer);
+        writtenFiles.push(storedPathOrUrl);
+        const evidenceId = `ev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        const uploadedAt = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO supporting_evidence (
-           evidence_id, report_id, uploaded_by, file_path, file_type, uploaded_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        evidenceId,
-        detail.report_id,
-        actor.user_id,
-        safeFileName,
-        file.mimetype.trim().toLowerCase(),
-        uploadedAt
-      );
+        await tx.run(
+          `INSERT INTO supporting_evidence (
+             evidence_id, report_id, uploaded_by, file_path, file_type, uploaded_at
+           ) VALUES (?, ?, ?, ?, ?, ?)`,
+          evidenceId,
+          detail.report_id,
+          actor.user_id,
+          storedPathOrUrl,
+          file.mimetype.trim().toLowerCase(),
+          uploadedAt
+        );
 
-      inserted.push({
-        evidence_id: evidenceId,
-        report_id: detail.report_id,
-        uploaded_by: actor.user_id,
-        file_type: file.mimetype.trim().toLowerCase(),
-        uploaded_at: uploadedAt,
-      });
-    }
-    db.exec('COMMIT;');
-    return inserted;
+        inserted.push({
+          evidence_id: evidenceId,
+          report_id: detail.report_id,
+          uploaded_by: actor.user_id,
+          file_type: file.mimetype.trim().toLowerCase(),
+          uploaded_at: uploadedAt,
+        });
+      }
+      return inserted;
+    });
   } catch (err) {
-    db.exec('ROLLBACK;');
-    deleteStoredFilesQuietly(uploadsDir, writtenFiles);
+    await deleteStoredFilesQuietly(uploadsDir, writtenFiles);
     throw err;
   }
 }
 
-export function getAuthorizedEvidenceFile(
-  db: DatabaseSync,
+export async function getAuthorizedEvidenceFile(
+  db: AppDatabase,
   uploadsDir: string,
   actor: PublicUserAccount,
   reportIdRaw: string,
   evidenceIdRaw: string
-): { absolutePath: string; mimeType: string; downloadName: string } {
-  const detail = getReportDetailById(db, actor, reportIdRaw);
+): Promise<{ buffer: Buffer; mimeType: string; downloadName: string }> {
+  const detail = await getReportDetailById(db, actor, reportIdRaw);
   const evidenceId = evidenceIdRaw.trim();
-  const row = db
-    .prepare(
-      `SELECT evidence_id, file_path, file_type
-       FROM supporting_evidence
-       WHERE evidence_id = ? AND report_id = ?`
-    )
-    .get(evidenceId, detail.report_id) as
-    | { evidence_id: string; file_path: string; file_type: string }
-    | undefined;
+  const row = await db.get<{ evidence_id: string; file_path: string; file_type: string }>(
+    `SELECT evidence_id, file_path, file_type
+     FROM supporting_evidence
+     WHERE evidence_id = ? AND report_id = ?`,
+    evidenceId,
+    detail.report_id
+  );
 
   if (!row) {
     throw new ReportServiceError(404, 'EVIDENCE_NOT_FOUND', 'Supporting evidence record not found.');
   }
 
-  const absolutePath = resolveEvidenceFilePath(uploadsDir, row.file_path);
-  if (!fs.existsSync(absolutePath)) {
+  const buffer = await readStoredEvidenceBuffer(uploadsDir, row.file_path);
+  if (!buffer) {
     throw new ReportServiceError(404, 'EVIDENCE_FILE_MISSING', 'Evidence file is unavailable.');
   }
 
   return {
-    absolutePath,
+    buffer,
     mimeType: row.file_type,
-    downloadName: row.file_path,
+    downloadName: extractEvidenceDownloadName(row.file_path),
   };
 }
 
-export function recordReportStatusChange(
-  db: DatabaseSync,
+export async function recordReportStatusChange(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string,
   nextStatusRaw: unknown,
   remarksRaw: unknown
-): ReportDetailDto {
+): Promise<ReportDetailDto> {
   if (!STATUS_UPDATE_ROLES.includes(actor.role)) {
     throw new ReportServiceError(
       403,
@@ -731,34 +744,30 @@ export function recordReportStatusChange(
   }
 
   const reportId = reportIdRaw.trim();
-  const existing = db
-    .prepare(
-      `SELECT r.report_id, r.current_status, r.title, l.area_name
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        current_status: ReportStatusValue;
-        title: string;
-        area_name: string;
-      }
-    | undefined;
+  const existing = await db.get<{
+    report_id: string;
+    current_status: ReportStatusValue;
+    title: string;
+    area_name: string;
+  }>(
+    `SELECT r.report_id, r.current_status, r.title, l.area_name
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!existing) {
     throw new ReportServiceError(404, 'REPORT_NOT_FOUND', 'No report found with that Report ID.');
   }
 
   const nextStatus = nextStatusRaw as ReportStatusValue;
-  const completedAssignmentRow = db
-    .prepare(
-      `SELECT assignment_id FROM maintenance_assignments
-       WHERE report_id = ? AND assignment_status = 'completed'
-       LIMIT 1`
-    )
-    .get(existing.report_id) as { assignment_id: string } | undefined;
+  const completedAssignmentRow = await db.get<{ assignment_id: string }>(
+    `SELECT assignment_id FROM maintenance_assignments
+     WHERE report_id = ? AND assignment_status = 'completed'
+     LIMIT 1`,
+    existing.report_id
+  );
 
   const transitionCheck = isReportStatusTransitionPermitted({
     currentStatus: existing.current_status,
@@ -776,20 +785,27 @@ export function recordReportStatusChange(
   const changedAt = new Date().toISOString();
   const historyId = `hist_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(`UPDATE problem_reports SET current_status = ? WHERE report_id = ?`).run(
+  await db.transaction(async (tx) => {
+    await tx.run(
+      `UPDATE problem_reports SET current_status = ? WHERE report_id = ?`,
       nextStatus,
       existing.report_id
     );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO report_history (
          history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(historyId, existing.report_id, actor.user_id, existing.current_status, nextStatus, remarks, changedAt);
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      historyId,
+      existing.report_id,
+      actor.user_id,
+      existing.current_status,
+      nextStatus,
+      remarks,
+      changedAt
+    );
 
-    dispatchWorkflowAlerts(db, {
+    await dispatchWorkflowAlerts(tx, {
       reportId: existing.report_id,
       areaName: existing.area_name,
       summary: `Authority updated ${existing.report_id} status to ${nextStatus}: ${remarks}`,
@@ -798,12 +814,7 @@ export function recordReportStatusChange(
       dedupeKey: `status:${existing.report_id}:${historyId}`,
       targetRoles: ['municipal_authority', 'traffic_safety', 'administrator'],
     });
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return getReportDetailById(db, actor, existing.report_id);
 }

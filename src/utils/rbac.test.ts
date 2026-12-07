@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NAV_ITEMS, ROLE_DEFINITIONS } from '../config/navigation';
 import { ERD_ENTITIES, SRS_REQUIREMENTS } from '../config/srsFoundationData';
-import { SEED_AI_ANALYSES, SEED_REPORTS } from '../data/seedShellData';
 import { TRANSLATIONS } from '../i18n/translations';
+import type { AIAnalysisRecord, ProblemReport } from '../types/domain';
 import {
   canAccessPage,
   filterReports,
@@ -80,7 +80,72 @@ test('coordinate validation checks global bounds and Bangladesh bounds', () => {
 });
 
 test('report and SRS requirement filters narrow records accurately', () => {
-  const criticalOnly = filterReports(SEED_REPORTS, SEED_AI_ANALYSES, { severity: 'critical' });
+  const sampleReports: ProblemReport[] = [
+    {
+      report_id: 'RPT-TEST-1',
+      user_id: 'USR-1',
+      location_id: 'LOC-1',
+      category_id: 'cat_pothole',
+      title: { bn: 'গভীর গর্ত', en: 'Deep pothole at intersection' },
+      description: { bn: 'বাম লেন বন্ধ হয়ে গেছে', en: 'Asphalt crater blocking left lane' },
+      current_status: 'submitted',
+      submitted_at: '2026-12-01T10:00:00.000Z',
+    },
+    {
+      report_id: 'RPT-TEST-2',
+      user_id: 'USR-1',
+      location_id: 'LOC-2',
+      category_id: 'cat_waterlogging',
+      title: { bn: 'তীব্র জলাবদ্ধতা', en: 'Severe waterlogging near culvert' },
+      description: { bn: 'হাঁটু সমান জমে থাকা পানি', en: 'Knee-deep stagnant water' },
+      current_status: 'validated',
+      submitted_at: '2026-12-01T11:00:00.000Z',
+    },
+    {
+      report_id: 'RPT-TEST-3',
+      user_id: 'USR-2',
+      location_id: 'LOC-3',
+      category_id: 'cat_streetlight',
+      title: { bn: 'অন্ধকার মোড়', en: 'Unlit street junction' },
+      description: { bn: 'সড়কবাতি তিন রাত ধরে নষ্ট', en: 'Pole light off for 3 nights' },
+      current_status: 'resolved',
+      submitted_at: '2026-12-01T12:00:00.000Z',
+    },
+  ];
+  const sampleAnalyses: AIAnalysisRecord[] = [
+    {
+      analysis_id: 'AI-1',
+      report_id: 'RPT-TEST-1',
+      reading_id: null,
+      detected_problem: { bn: 'গর্ত', en: 'pothole' },
+      severity_level: 'critical',
+      confidence_score: 0.94,
+      priority_score: 92,
+      analyzed_at: '2026-12-01T10:05:00.000Z',
+    },
+    {
+      analysis_id: 'AI-2',
+      report_id: 'RPT-TEST-2',
+      reading_id: null,
+      detected_problem: { bn: 'জলাবদ্ধতা', en: 'waterlogging' },
+      severity_level: 'critical',
+      confidence_score: 0.91,
+      priority_score: 88,
+      analyzed_at: '2026-12-01T11:05:00.000Z',
+    },
+    {
+      analysis_id: 'AI-3',
+      report_id: 'RPT-TEST-3',
+      reading_id: null,
+      detected_problem: { bn: 'সড়কবাতি', en: 'streetlight' },
+      severity_level: 'low',
+      confidence_score: 0.85,
+      priority_score: 30,
+      analyzed_at: '2026-12-01T12:05:00.000Z',
+    },
+  ];
+
+  const criticalOnly = filterReports(sampleReports, sampleAnalyses, { severity: 'critical' });
   assert.equal(criticalOnly.length, 2);
 
   const iotFRs = filterSrsRequirements('', 'iot_ai');

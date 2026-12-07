@@ -44,11 +44,11 @@ async function startIsolatedAuditServer() {
   process.env.SESSION_SECRET = 'pothsheba_phase9_e2e_audit_test_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   resetSessionRevocationCacheForTests();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp({
     rateLimits: {
@@ -73,7 +73,7 @@ async function startIsolatedAuditServer() {
     dbPath: process.env.DATABASE_PATH,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       resetSessionRevocationCacheForTests();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
@@ -109,7 +109,7 @@ test('Phase 9 E2E Audit: empty-DB zero states, 6-role full lifecycle, traffic_sa
     assert.equal(healthBody.status, 'ok');
     assert.equal(healthBody.database.connected, true);
     assert.equal(healthBody.database.foreignKeysEnabled, true);
-    assert.equal(healthBody.database.schemaVersion, 3);
+    assert.equal(healthBody.database.schemaVersion, 4);
     assert.equal(healthBody.database.expectedTableCount, 12);
     assert.equal(healthBody.database.missingTables.length, 0);
 
@@ -400,19 +400,17 @@ test('Phase 9 E2E Audit: empty-DB zero states, 6-role full lifecycle, traffic_sa
     // 7. Smart Map, Waterlogging, Hazard Monitoring, and Alerts (FR18-FR22)
     // Insert one legacy/corrupt out-of-bounds report directly in DB to verify unmapped handling without fabricating coords
     const directDb = createDatabaseConnection(dbPath);
-    directDb
-      .prepare(
-        `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
-         VALUES ('loc_bad_bounds', 51.5074, -0.1278, 'External Coords', 'Out of Bounds')`
-      )
-      .run();
-    directDb
-      .prepare(
-        `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
-         VALUES ('PS-2026-BADCOORD', ?, 'cat_pothole', 'loc_bad_bounds', 'Out of bounds test', 'Verify unmapped reporting', 'submitted', ?)`
-      )
-      .run(citizenUser.user_id, new Date().toISOString());
-    directDb.close();
+    await directDb.run(
+      `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
+       VALUES ('loc_bad_bounds', 51.5074, -0.1278, 'External Coords', 'Out of Bounds')`
+    );
+    await directDb.run(
+      `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
+       VALUES ('PS-2026-BADCOORD', ?, 'cat_pothole', 'loc_bad_bounds', 'Out of bounds test', 'Verify unmapped reporting', 'submitted', ?)`,
+      citizenUser.user_id,
+      new Date().toISOString()
+    );
+    await directDb.close();
 
     const mapData = (await (await fetch(`${baseUrl}/api/map/reports`)).json()) as {
       mappedReports: Array<{ report_id: string }>;

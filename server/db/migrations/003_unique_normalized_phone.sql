@@ -1,6 +1,6 @@
 -- Phase 8: Enforce database-level uniqueness on normalized phone numbers
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_accounts_normalized_phone
-ON user_accounts (
+ON user_accounts ((
   CASE
     WHEN length(replace(replace(trim(phone), ' ', ''), '-', '')) = 11
          AND substr(replace(replace(trim(phone), ' ', ''), '-', ''), 1, 2) = '01'
@@ -10,4 +10,4 @@ ON user_accounts (
     THEN '+' || replace(replace(trim(phone), ' ', ''), '-', '')
     ELSE replace(replace(trim(phone), ' ', ''), '-', '')
   END
-);
+));

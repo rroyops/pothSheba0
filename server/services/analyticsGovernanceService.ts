@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../db/types.ts';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import {
   classifyHazardSensorLevel,
@@ -225,24 +225,12 @@ function createEmptyStatusRecord(): Record<ReportStatusValue, number> {
   };
 }
 
-function buildIotAnalytics(
-  db: DatabaseSync,
+async function buildIotAnalytics(
+  db: AppDatabase,
   startIso: string | null,
   endIso: string | null,
   granularity: TrendGranularity
-): AnalyticsIotSummaryDto {
-  const sensorRows = db
-    .prepare(
-      `SELECT sensor_id, sensor_type, source_type, sensor_status
-       FROM iot_sensors`
-    )
-    .all() as Array<{
-    sensor_id: string;
-    sensor_type: SensorTypeValue;
-    source_type: SensorSourceTypeValue;
-    sensor_status: SensorStatusValue;
-  }>;
-
+): Promise<AnalyticsIotSummaryDto> {
   const readingConds: string[] = [];
   const readingParams: Array<string> = [];
   if (startIso) {
@@ -255,20 +243,30 @@ function buildIotAnalytics(
   }
   const readingWhere = readingConds.length > 0 ? `WHERE ${readingConds.join(' AND ')}` : '';
 
-  const readingRows = db
-    .prepare(
+  const [sensorRows, readingRows] = await Promise.all([
+    db.all<{
+      sensor_id: string;
+      sensor_type: SensorTypeValue;
+      source_type: SensorSourceTypeValue;
+      sensor_status: SensorStatusValue;
+    }>(
+      `SELECT sensor_id, sensor_type, source_type, sensor_status
+       FROM iot_sensors`
+    ),
+    db.all<{
+      sensor_id: string;
+      sensor_type: SensorTypeValue;
+      value: number;
+      received_at: string;
+    }>(
       `SELECT d.sensor_id, s.sensor_type, d.value, d.received_at
        FROM incoming_sensor_data d
        JOIN iot_sensors s ON s.sensor_id = d.sensor_id
        ${readingWhere}
-       ORDER BY d.received_at ASC`
-    )
-    .all(...readingParams) as Array<{
-    sensor_id: string;
-    sensor_type: SensorTypeValue;
-    value: number;
-    received_at: string;
-  }>;
+       ORDER BY d.received_at ASC`,
+      ...readingParams
+    ),
+  ]);
 
   let onlineSensors = 0;
   let intermittentSensors = 0;
@@ -319,7 +317,7 @@ function buildIotAnalytics(
   >();
 
   for (const r of readingRows) {
-    const level = classifyHazardSensorLevel(r.sensor_type, r.value);
+    const level = classifyHazardSensorLevel(r.sensor_type, Number(r.value));
     const isElevated = level === 'elevated' || level === 'critical';
     if (isElevated) {
       elevatedReadings += 1;
@@ -371,8 +369,8 @@ interface ScopedAnalyticsOptions {
   iotOnlyMode?: boolean;
 }
 
-function computeAnalyticsDataset(
-  db: DatabaseSync,
+async function computeAnalyticsDataset(
+  db: AppDatabase,
   filters:
     | {
         date_from?: string;
@@ -384,7 +382,7 @@ function computeAnalyticsDataset(
       }
     | undefined,
   options: ScopedAnalyticsOptions
-): AnalyticsSummaryDto {
+): Promise<AnalyticsSummaryDto> {
   const granularity = normalizeTrendGranularity(filters?.granularity);
   const startIso = normalizeDateFilterBound(filters?.date_from, 'start');
   const endIso = normalizeDateFilterBound(filters?.date_to, 'end');
@@ -394,17 +392,21 @@ function computeAnalyticsDataset(
 
   // IoT/Data Team strict telemetry-only scope (no citizen reports or maintenance staff breakdown)
   if (options.iotOnlyMode) {
-    const aiRows = db
-      .prepare(
+    const [aiRows, iotAnalytics, categories] = await Promise.all([
+      db.all<{ severity_level: SeverityLevelValue; priority_score: number }>(
         `SELECT a.severity_level, a.priority_score
          FROM ai_analysis_records a
-         JOIN (
-           SELECT report_id, MAX(rowid) AS max_rowid
-           FROM ai_analysis_records
-           GROUP BY report_id
-         ) latest ON latest.report_id = a.report_id AND latest.max_rowid = a.rowid`
-      )
-      .all() as Array<{ severity_level: SeverityLevelValue; priority_score: number }>;
+         WHERE a.analysis_id = (
+           SELECT a2.analysis_id
+           FROM ai_analysis_records a2
+           WHERE a2.report_id = a.report_id
+           ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+           LIMIT 1
+         )`
+      ),
+      buildIotAnalytics(db, startIso, endIso, granularity),
+      listCategories(db),
+    ]);
 
     const bySeverity: Record<SeverityLevelValue | 'unclassified', number> = {
       critical: 0,
@@ -422,12 +424,12 @@ function computeAnalyticsDataset(
     };
     let prioritySum = 0;
     for (const row of aiRows) {
+      const score = Number(row.priority_score);
       bySeverity[row.severity_level] += 1;
-      byPriority[getPriorityLevelFromScore(row.priority_score)] += 1;
-      prioritySum += row.priority_score;
+      byPriority[getPriorityLevelFromScore(score)] += 1;
+      prioritySum += score;
     }
 
-    const iotAnalytics = buildIotAnalytics(db, startIso, endIso, granularity);
     const waterSensorStats = iotAnalytics.by_sensor_type.find(
       (item) => item.sensor_type === 'water_depth'
     );
@@ -445,7 +447,7 @@ function computeAnalyticsDataset(
         area: null,
         granularity,
       },
-      categories: listCategories(db),
+      categories,
       available_areas: [],
       summary: {
         total_reports: 0,
@@ -505,33 +507,7 @@ function computeAnalyticsDataset(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const reportRows = db
-    .prepare(
-      `SELECT
-         r.report_id,
-         r.category_id,
-         c.category_name,
-         r.current_status,
-         r.submitted_at,
-         l.area_name,
-         l.latitude,
-         l.longitude,
-         a.severity_level,
-         a.priority_score
-       FROM problem_reports r
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id
-         FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       ${whereClause}
-       ORDER BY r.submitted_at ASC`
-    )
-    .all(...params) as unknown as Array<{
+  const reportRows = await db.all<{
     report_id: string;
     category_id: string;
     category_name: string;
@@ -542,7 +518,32 @@ function computeAnalyticsDataset(
     longitude: number;
     severity_level: SeverityLevelValue | null;
     priority_score: number | null;
-  }>;
+  }>(
+    `SELECT
+       r.report_id,
+       r.category_id,
+       c.category_name,
+       r.current_status,
+       r.submitted_at,
+       l.area_name,
+       l.latitude,
+       l.longitude,
+       a.severity_level,
+       a.priority_score
+     FROM problem_reports r
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id
+       FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     ${whereClause}
+     ORDER BY r.submitted_at ASC`,
+    ...params
+  );
 
   let openReports = 0;
   let assignedReports = 0;
@@ -612,10 +613,11 @@ function computeAnalyticsDataset(
       bySeverity.unclassified += 1;
     }
 
-    if (row.priority_score !== null) {
-      const pLevel = getPriorityLevelFromScore(row.priority_score);
+    const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
+    if (priorityScore !== null) {
+      const pLevel = getPriorityLevelFromScore(priorityScore);
       byPriority[pLevel] += 1;
-      prioritySum += row.priority_score;
+      prioritySum += priorityScore;
       priorityCount += 1;
     } else {
       byPriority.unclassified += 1;
@@ -628,7 +630,7 @@ function computeAnalyticsDataset(
       hazardReports += 1;
     }
 
-    const coordCheck = validateCoordinates(row.latitude, row.longitude, {
+    const coordCheck = validateCoordinates(Number(row.latitude), Number(row.longitude), {
       requireBangladeshBounds: true,
     });
     if (coordCheck.valid) {
@@ -690,43 +692,39 @@ function computeAnalyticsDataset(
   }
 
   // Attribute resolved counts to actual resolution date from report_history (deduplicated per report_id)
-  const resolutionRows = db
-    .prepare(
-      `WITH filtered_reports AS (
-         SELECT r.report_id, r.current_status
-         FROM problem_reports r
-         JOIN categories c ON c.category_id = r.category_id
-         JOIN location_data l ON l.location_id = r.location_id
-         LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-           SELECT a2.analysis_id
-           FROM ai_analysis_records a2
-           WHERE a2.report_id = r.report_id
-           ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-           LIMIT 1
-         )
-         ${whereClause}
-       ),
-       ranked_resolutions AS (
-         SELECT
-           h.report_id,
-           h.changed_at,
-           ROW_NUMBER() OVER (
-             PARTITION BY h.report_id
-             ORDER BY h.changed_at DESC, h.rowid DESC
-           ) AS rn
-         FROM report_history h
-         JOIN filtered_reports fr ON fr.report_id = h.report_id
-         WHERE fr.current_status = 'resolved'
-           AND h.new_status = 'resolved'
+  const resolutionRows = await db.all<{ report_id: string; resolved_at: string }>(
+    `WITH filtered_reports AS (
+       SELECT r.report_id, r.current_status
+       FROM problem_reports r
+       JOIN categories c ON c.category_id = r.category_id
+       JOIN location_data l ON l.location_id = r.location_id
+       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+         SELECT a2.analysis_id
+         FROM ai_analysis_records a2
+         WHERE a2.report_id = r.report_id
+         ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+         LIMIT 1
        )
-       SELECT report_id, changed_at AS resolved_at
-       FROM ranked_resolutions
-       WHERE rn = 1`
-    )
-    .all(...params) as unknown as Array<{
-    report_id: string;
-    resolved_at: string;
-  }>;
+       ${whereClause}
+     ),
+     ranked_resolutions AS (
+       SELECT
+         h.report_id,
+         h.changed_at,
+         ROW_NUMBER() OVER (
+           PARTITION BY h.report_id
+           ORDER BY h.changed_at DESC, h.history_id DESC
+         ) AS rn
+       FROM report_history h
+       JOIN filtered_reports fr ON fr.report_id = h.report_id
+       WHERE fr.current_status = 'resolved'
+         AND h.new_status = 'resolved'
+     )
+     SELECT report_id, changed_at AS resolved_at
+     FROM ranked_resolutions
+     WHERE rn = 1`,
+    ...params
+  );
 
   for (const resRow of resolutionRows) {
     const resolvedBucketKey = toTrendBucketKey(resRow.resolved_at, granularity);
@@ -742,7 +740,7 @@ function computeAnalyticsDataset(
 
   // Telemetry stats (when permitted for role scope)
   const iotAnalytics = options.includeIotAnalytics
-    ? buildIotAnalytics(db, startIso, endIso, granularity)
+    ? await buildIotAnalytics(db, startIso, endIso, granularity)
     : null;
 
   const waterStats = iotAnalytics?.by_sensor_type.find((t) => t.sensor_type === 'water_depth');
@@ -760,41 +758,7 @@ function computeAnalyticsDataset(
       ? [...params, options.onlyMaintenanceUserId]
       : params;
 
-    const workloadRows = db
-      .prepare(
-        `WITH filtered_reports AS (
-           SELECT r.report_id, r.current_status
-           FROM problem_reports r
-           JOIN categories c ON c.category_id = r.category_id
-           JOIN location_data l ON l.location_id = r.location_id
-           LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-             SELECT a2.analysis_id
-             FROM ai_analysis_records a2
-             WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-             LIMIT 1
-           )
-           ${whereClause}
-         )
-         SELECT
-           u.user_id,
-           u.full_name,
-           u.account_status,
-           SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-           SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'accepted' THEN 1 ELSE 0 END) AS accepted_count,
-           SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
-           SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
-           SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'completed' AND fr.current_status = 'resolved' THEN 1 ELSE 0 END) AS verified_resolved_count,
-           COUNT(fr.report_id) AS total_assignments
-         FROM user_accounts u
-         LEFT JOIN maintenance_assignments ma ON ma.assigned_to = u.user_id
-         LEFT JOIN filtered_reports fr ON fr.report_id = ma.report_id
-         WHERE u.role = 'maintenance_team'
-           ${userFilterCond}
-         GROUP BY u.user_id, u.full_name, u.account_status
-         ORDER BY total_assignments DESC, u.full_name ASC`
-      )
-      .all(...workloadParams) as unknown as Array<{
+    const workloadRows = await db.all<{
       user_id: string;
       full_name: string;
       account_status: string;
@@ -804,7 +768,40 @@ function computeAnalyticsDataset(
       completed_count: number | null;
       verified_resolved_count: number | null;
       total_assignments: number | null;
-    }>;
+    }>(
+      `WITH filtered_reports AS (
+         SELECT r.report_id, r.current_status
+         FROM problem_reports r
+         JOIN categories c ON c.category_id = r.category_id
+         JOIN location_data l ON l.location_id = r.location_id
+         LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+           SELECT a2.analysis_id
+           FROM ai_analysis_records a2
+           WHERE a2.report_id = r.report_id
+           ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+           LIMIT 1
+         )
+         ${whereClause}
+       )
+       SELECT
+         u.user_id,
+         u.full_name,
+         u.account_status,
+         SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+         SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'accepted' THEN 1 ELSE 0 END) AS accepted_count,
+         SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
+         SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+         SUM(CASE WHEN fr.report_id IS NOT NULL AND ma.assignment_status = 'completed' AND fr.current_status = 'resolved' THEN 1 ELSE 0 END) AS verified_resolved_count,
+         COUNT(fr.report_id) AS total_assignments
+       FROM user_accounts u
+       LEFT JOIN maintenance_assignments ma ON ma.assigned_to = u.user_id
+       LEFT JOIN filtered_reports fr ON fr.report_id = ma.report_id
+       WHERE u.role = 'maintenance_team'
+         ${userFilterCond}
+       GROUP BY u.user_id, u.full_name, u.account_status
+       ORDER BY total_assignments DESC, u.full_name ASC`,
+      ...workloadParams
+    );
 
     maintenanceWorkload = workloadRows.map((w) => ({
       user_id: w.user_id,
@@ -824,8 +821,8 @@ function computeAnalyticsDataset(
   const baseAreaParams = options.extraReportParams ?? [];
   const baseAreaWhere =
     baseAreaConditions.length > 0 ? `WHERE ${baseAreaConditions.join(' AND ')}` : '';
-  const availableAreaRows = db
-    .prepare(
+  const [availableAreaRows, categories] = await Promise.all([
+    db.all<{ area_name: string }>(
       `SELECT DISTINCT l.area_name
        FROM problem_reports r
        JOIN location_data l ON l.location_id = r.location_id
@@ -833,29 +830,33 @@ function computeAnalyticsDataset(
          SELECT a2.analysis_id
          FROM ai_analysis_records a2
          WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+         ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
          LIMIT 1
        )
        ${baseAreaWhere}
-       ORDER BY l.area_name ASC`
-    )
-    .all(...baseAreaParams) as Array<{ area_name: string }>;
+       ORDER BY l.area_name ASC`,
+      ...baseAreaParams
+    ),
+    listCategories(db),
+  ]);
 
   let nearbyPublicAreas: AnalyticsSummaryDto['nearby_public_areas'];
   if (options.includeNearbyPublicAreas) {
-    const publicAreaRows = db
-      .prepare(
-        `SELECT
-           l.area_name,
-           COUNT(*) AS total_reports,
-           SUM(CASE WHEN r.current_status = 'resolved' THEN 1 ELSE 0 END) AS resolved_reports
-         FROM problem_reports r
-         JOIN location_data l ON l.location_id = r.location_id
-         GROUP BY l.area_name
-         ORDER BY total_reports DESC, l.area_name ASC
-         LIMIT 5`
-      )
-      .all() as Array<{ area_name: string; total_reports: number; resolved_reports: number }>;
+    const publicAreaRows = await db.all<{
+      area_name: string;
+      total_reports: number;
+      resolved_reports: number;
+    }>(
+      `SELECT
+         l.area_name,
+         COUNT(*) AS total_reports,
+         SUM(CASE WHEN r.current_status = 'resolved' THEN 1 ELSE 0 END) AS resolved_reports
+       FROM problem_reports r
+       JOIN location_data l ON l.location_id = r.location_id
+       GROUP BY l.area_name
+       ORDER BY total_reports DESC, l.area_name ASC
+       LIMIT 5`
+    );
 
     nearbyPublicAreas = publicAreaRows.map((row) => ({
       area_name: row.area_name,
@@ -878,7 +879,7 @@ function computeAnalyticsDataset(
       area: area && area !== 'all' ? area : null,
       granularity,
     },
-    categories: listCategories(db),
+    categories,
     available_areas: availableAreaRows.map((a) => a.area_name),
     summary: {
       total_reports: totalReports,
@@ -918,8 +919,8 @@ function computeAnalyticsDataset(
   };
 }
 
-export function getAnalyticsSummary(
-  db: DatabaseSync,
+export async function getAnalyticsSummary(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: {
     date_from?: string;
@@ -929,7 +930,7 @@ export function getAnalyticsSummary(
     area?: string;
     granularity?: string;
   }
-): AnalyticsSummaryDto {
+): Promise<AnalyticsSummaryDto> {
   if (!ANALYTICS_VIEW_ROLES.includes(actor.role)) {
     throw new AnalyticsGovernanceError(
       403,
@@ -950,8 +951,8 @@ export function getAnalyticsSummary(
   });
 }
 
-export function getRoleScopedAnalyticsCharts(
-  db: DatabaseSync,
+export async function getRoleScopedAnalyticsCharts(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: {
     date_from?: string;
@@ -961,7 +962,7 @@ export function getRoleScopedAnalyticsCharts(
     area?: string;
     granularity?: string;
   }
-): AnalyticsSummaryDto {
+): Promise<AnalyticsSummaryDto> {
   if (!ALL_SRS_ROLES.includes(actor.role)) {
     throw new AnalyticsGovernanceError(403, 'FORBIDDEN_ROLE', 'Invalid user role.');
   }
@@ -1025,8 +1026,8 @@ export function getRoleScopedAnalyticsCharts(
 }
 
 // FR28: Administrator Audit Trail over append-only report_history & governance audit log
-export function listAdminAuditHistory(
-  db: DatabaseSync,
+export async function listAdminAuditHistory(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: {
     report_id?: string;
@@ -1037,7 +1038,7 @@ export function listAdminAuditHistory(
     action_type?: string;
     limit?: number;
   }
-): AdminAuditHistoryResponseDto {
+): Promise<AdminAuditHistoryResponseDto> {
   if (actor.role !== 'administrator') {
     throw new AnalyticsGovernanceError(
       403,
@@ -1088,28 +1089,42 @@ export function listAdminAuditHistory(
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     params.push(limit);
 
-    rows = db
-      .prepare(
-        `SELECT
-           h.history_id, h.report_id, r.title AS report_title, r.category_id, c.category_name,
-           l.area_name, r.current_status AS current_report_status,
-           h.changed_by, u.full_name AS changed_by_name, u.role AS changed_by_role,
-           h.previous_status, h.new_status, h.remarks, h.changed_at
-         FROM report_history h
-         JOIN problem_reports r ON r.report_id = h.report_id
-         JOIN categories c ON c.category_id = r.category_id
-         JOIN location_data l ON l.location_id = r.location_id
-         JOIN user_accounts u ON u.user_id = h.changed_by
-         ${whereClause}
-         ORDER BY h.changed_at DESC, h.rowid DESC
-         LIMIT ?`
-      )
-      .all(...params) as unknown as Array<
-      Omit<AdminAuditHistoryEntryDto, 'category_name'> & { category_name: string }
-    >;
+    rows = await db.all<Omit<AdminAuditHistoryEntryDto, 'category_name'> & { category_name: string }>(
+      `SELECT
+         h.history_id, h.report_id, r.title AS report_title, r.category_id, c.category_name,
+         l.area_name, r.current_status AS current_report_status,
+         h.changed_by, u.full_name AS changed_by_name, u.role AS changed_by_role,
+         h.previous_status, h.new_status, h.remarks, h.changed_at
+       FROM report_history h
+       JOIN problem_reports r ON r.report_id = h.report_id
+       JOIN categories c ON c.category_id = r.category_id
+       JOIN location_data l ON l.location_id = r.location_id
+       JOIN user_accounts u ON u.user_id = h.changed_by
+       ${whereClause}
+       ORDER BY h.changed_at DESC, h.history_id DESC
+       LIMIT ?`,
+      ...params
+    );
   }
 
-  const allGovernanceEntries = readGovernanceAuditEntries(db);
+  const [allGovernanceEntries, totalsRow] = await Promise.all([
+    readGovernanceAuditEntries(db),
+    db.get<{
+      total_history_records: number;
+      total_reports_tracked: number;
+      active_users_count: number;
+      suspended_users_count: number;
+      pending_users_count: number;
+    }>(
+      `SELECT
+         (SELECT COUNT(*) FROM report_history) AS total_history_records,
+         (SELECT COUNT(DISTINCT report_id) FROM report_history) AS total_reports_tracked,
+         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'active') AS active_users_count,
+         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'suspended') AS suspended_users_count,
+         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'pending') AS pending_users_count`
+    ),
+  ]);
+
   const filteredGovernanceEntries =
     source === 'report_history' || (status && status !== 'all')
       ? []
@@ -1144,24 +1159,7 @@ export function listAdminAuditHistory(
           })
           .slice(0, limit);
 
-  const totalsRow = db
-    .prepare(
-      `SELECT
-         (SELECT COUNT(*) FROM report_history) AS total_history_records,
-         (SELECT COUNT(DISTINCT report_id) FROM report_history) AS total_reports_tracked,
-         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'active') AS active_users_count,
-         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'suspended') AS suspended_users_count,
-         (SELECT COUNT(*) FROM user_accounts WHERE account_status = 'pending') AS pending_users_count`
-    )
-    .get() as {
-    total_history_records: number;
-    total_reports_tracked: number;
-    active_users_count: number;
-    suspended_users_count: number;
-    pending_users_count: number;
-  };
-
-  const totalHistoryRecords = Number(totalsRow.total_history_records ?? 0);
+  const totalHistoryRecords = Number(totalsRow?.total_history_records ?? 0);
   const totalGovernanceRecords = allGovernanceEntries.length;
 
   return {
@@ -1177,10 +1175,10 @@ export function listAdminAuditHistory(
       total_history_records: totalHistoryRecords,
       total_governance_records: totalGovernanceRecords,
       total_combined_records: totalHistoryRecords + totalGovernanceRecords,
-      total_reports_tracked: Number(totalsRow.total_reports_tracked ?? 0),
-      active_users_count: Number(totalsRow.active_users_count ?? 0),
-      suspended_users_count: Number(totalsRow.suspended_users_count ?? 0),
-      pending_users_count: Number(totalsRow.pending_users_count ?? 0),
+      total_reports_tracked: Number(totalsRow?.total_reports_tracked ?? 0),
+      active_users_count: Number(totalsRow?.active_users_count ?? 0),
+      suspended_users_count: Number(totalsRow?.suspended_users_count ?? 0),
+      pending_users_count: Number(totalsRow?.pending_users_count ?? 0),
     },
   };
 }

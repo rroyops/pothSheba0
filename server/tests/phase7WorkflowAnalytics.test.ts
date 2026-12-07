@@ -45,10 +45,10 @@ async function startIsolatedPhase7Server() {
   process.env.SESSION_SECRET = 'pothsheba_phase7_test_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -65,7 +65,7 @@ async function startIsolatedPhase7Server() {
     dbPath: process.env.DATABASE_PATH,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -858,56 +858,54 @@ test('FR27 Analytics regression: maintenance_workload filters and trends_over_ti
   });
   assert.equal(r3Verify.status, 200);
 
-  // Set deterministic multi-day submission dates and multi-history resolution dates directly in SQLite
+  // Set deterministic multi-day submission dates and multi-history resolution dates directly in DB
   const db = createDatabaseConnection(srv.dbPath);
   try {
-    db.exec('BEGIN');
-    db.prepare(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`).run(
-      '2026-04-01T08:00:00.000Z',
-      r1Id
-    );
-    db.prepare(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`).run(
-      '2026-04-01T12:00:00.000Z',
-      r2Id
-    );
-    db.prepare(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`).run(
-      '2026-04-10T09:00:00.000Z',
-      r3Id
-    );
-    db.prepare(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`).run(
-      '2026-04-10T15:00:00.000Z',
-      r4Id
-    );
+    await db.transaction(async (tx) => {
+      await tx.run(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`, '2026-04-01T08:00:00.000Z', r1Id);
+      await tx.run(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`, '2026-04-01T12:00:00.000Z', r2Id);
+      await tx.run(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`, '2026-04-10T09:00:00.000Z', r3Id);
+      await tx.run(`UPDATE problem_reports SET submitted_at = ? WHERE report_id = ?`, '2026-04-10T15:00:00.000Z', r4Id);
 
-    // Adjust R1's first resolved entry to 2026-04-04, then add a reopen + second resolved entry on 2026-04-06
-    db.prepare(
-      `UPDATE report_history SET changed_at = '2026-04-04T11:00:00.000Z'
-       WHERE report_id = ? AND new_status = 'resolved'`
-    ).run(r1Id);
-    db.prepare(
-      `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
-       VALUES (?, ?, ?, 'resolved', 'in_progress', 'Reopened for kerb seal inspection', '2026-04-05T09:00:00.000Z')`
-    ).run('hist_r1_reopen', r1Id, municipal.userId);
-    db.prepare(
-      `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
-       VALUES (?, ?, ?, 'in_progress', 'resolved', 'Final verification after kerb seal', '2026-04-06T16:30:00.000Z')`
-    ).run('hist_r1_resolved_final', r1Id, municipal.userId);
+      // Adjust R1's first resolved entry to 2026-04-04, then add a reopen + second resolved entry on 2026-04-06
+      await tx.run(
+        `UPDATE report_history SET changed_at = '2026-04-04T11:00:00.000Z'
+         WHERE report_id = ? AND new_status = 'resolved'`,
+        r1Id
+      );
+      await tx.run(
+        `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
+         VALUES (?, ?, ?, 'resolved', 'in_progress', 'Reopened for kerb seal inspection', '2026-04-05T09:00:00.000Z')`,
+        'hist_r1_reopen',
+        r1Id,
+        municipal.userId
+      );
+      await tx.run(
+        `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
+         VALUES (?, ?, ?, 'in_progress', 'resolved', 'Final verification after kerb seal', '2026-04-06T16:30:00.000Z')`,
+        'hist_r1_resolved_final',
+        r1Id,
+        municipal.userId
+      );
 
-    // R3 resolved on 2026-04-12 (different day from 2026-04-10 submission)
-    db.prepare(
-      `UPDATE report_history SET changed_at = '2026-04-12T10:15:00.000Z'
-       WHERE report_id = ? AND new_status = 'resolved'`
-    ).run(r3Id);
+      // R3 resolved on 2026-04-12 (different day from 2026-04-10 submission)
+      await tx.run(
+        `UPDATE report_history SET changed_at = '2026-04-12T10:15:00.000Z'
+         WHERE report_id = ? AND new_status = 'resolved'`,
+        r3Id
+      );
 
-    // R4 has a stale resolved history row on 2026-04-11, even though current_status remains 'assigned'
-    db.prepare(
-      `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
-       VALUES (?, ?, ?, 'in_progress', 'resolved', 'Erroneous early closure before reopen', '2026-04-11T14:00:00.000Z')`
-    ).run('hist_r4_stale_resolved', r4Id, municipal.userId);
-
-    db.exec('COMMIT');
+      // R4 has a stale resolved history row on 2026-04-11, even though current_status remains 'assigned'
+      await tx.run(
+        `INSERT INTO report_history (history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at)
+         VALUES (?, ?, ?, 'in_progress', 'resolved', 'Erroneous early closure before reopen', '2026-04-11T14:00:00.000Z')`,
+        'hist_r4_stale_resolved',
+        r4Id,
+        municipal.userId
+      );
+    });
   } finally {
-    db.close();
+    await db.close();
   }
 
   type AnalyticsPayload = {

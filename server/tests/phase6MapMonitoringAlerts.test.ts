@@ -43,10 +43,10 @@ async function startIsolatedPhase6Server() {
   process.env.SESSION_SECRET = 'pothsheba_phase6_test_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -63,7 +63,7 @@ async function startIsolatedPhase6Server() {
     dbPath: process.env.DATABASE_PATH,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -328,19 +328,16 @@ test('Phase 6 Smart Map (FR20-FR21), Waterlogging & Hazards (FR18-FR19), and Ale
 
   // 7. Insert a legacy DB report with outside-Bangladesh coordinates to verify Smart Map never fabricates pins
   const directDb = createDatabaseConnection(srv.dbPath);
-  directDb
-    .prepare(
-      `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
-       VALUES ('loc_bad_coord', 51.5074, -0.1278, 'Invalid External Test Road', 'Outside BD')`
-    )
-    .run();
-  directDb
-    .prepare(
-      `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
-       VALUES ('PS-2026-BADCRD', ?, 'cat_hazard', 'loc_bad_coord', 'Unmapped Out-Of-Bounds Report', 'Coordinates outside Bangladesh bounds must not appear on map.', 'submitted', '2025-01-15T10:00:00.000Z')`
-    )
-    .run(citizenData.user.user_id);
-  directDb.close();
+  await directDb.run(
+    `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
+     VALUES ('loc_bad_coord', 51.5074, -0.1278, 'Invalid External Test Road', 'Outside BD')`
+  );
+  await directDb.run(
+    `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
+     VALUES ('PS-2026-BADCRD', ?, 'cat_hazard', 'loc_bad_coord', 'Unmapped Out-Of-Bounds Report', 'Coordinates outside Bangladesh bounds must not appear on map.', 'submitted', '2025-01-15T10:00:00.000Z')`,
+    citizenData.user.user_id
+  );
+  await directDb.close();
 
   // Public Smart Map endpoint check (FR20 & FR21 + PII safety)
   const mapRes = await fetch(`${srv.baseUrl}/api/map/reports`);

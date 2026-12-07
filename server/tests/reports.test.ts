@@ -42,10 +42,10 @@ async function startIsolatedReportServer() {
   process.env.UPLOADS_DIR = uploadsDir;
   process.env.SESSION_SECRET = 'pothsheba_reports_test_secret_0123456789';
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -63,7 +63,7 @@ async function startIsolatedReportServer() {
     uploadsDir,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -310,14 +310,15 @@ test('FR4, FR5, FR6, FR8, FR13, FR23, FR28 end-to-end reporting, evidence securi
     assert.equal(createdBody.report.history[0].previous_status, null);
     assert.equal(createdBody.report.history[0].new_status, 'submitted');
 
-    // Verify filesystem upload exists and SQLite stores only safe filename metadata
+    // Verify filesystem upload exists and DB stores only safe filename metadata
     const verifyDb = createDatabaseConnection(dbPath);
-    const evRow = verifyDb
-      .prepare(`SELECT file_path FROM supporting_evidence WHERE evidence_id = ?`)
-      .get(evidenceId) as { file_path: string };
+    const evRow = (await verifyDb.get<{ file_path: string }>(
+      `SELECT file_path FROM supporting_evidence WHERE evidence_id = ?`,
+      evidenceId
+    ))!;
     assert.match(evRow.file_path, /^ev_[a-f0-9]{24}\.png$/);
     assert.equal(fs.existsSync(path.join(uploadsDir, evRow.file_path)), true);
-    verifyDb.close();
+    await verifyDb.close();
 
     // 7. FR8: Maintenance team can submit & track own report
     const maintForm = new FormData();

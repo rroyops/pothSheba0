@@ -8,8 +8,11 @@ export interface ServerConfig {
   databasePath: string;
   uploadsDir: string;
   isProduction: boolean;
+  isVercel: boolean;
+  blobReadWriteToken: string | null;
   sessionSecret: string;
   sessionTtlSeconds: number;
+  corsAllowedOrigins: string[];
 }
 
 const PLACEHOLDER_SECRET_VALUES = new Set([
@@ -122,11 +125,105 @@ export function getConfiguredGeminiApiKey(): string | null {
   return raw;
 }
 
+function normalizeOriginPattern(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === '*') {
+    return null;
+  }
+  // Optional scoped subdomain wildcard (e.g., https://*.vercel.app)
+  const wildcardMatch = trimmed.match(/^(https?):\/\/\*\.([a-z0-9.-]+)(?::(\d+))?$/i);
+  if (wildcardMatch) {
+    const scheme = wildcardMatch[1].toLowerCase();
+    const baseDomain = wildcardMatch[2].toLowerCase();
+    const port = wildcardMatch[3] ? `:${wildcardMatch[3]}` : '';
+    return `${scheme}://*.${baseDomain}${port}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function parseCorsAllowedOrigins(
+  rawList: string | undefined,
+  extraOrigin?: string | undefined
+): string[] {
+  const set = new Set<string>();
+  const candidates = [
+    ...(rawList ? rawList.split(',') : []),
+    ...(extraOrigin ? [extraOrigin] : []),
+  ];
+  for (const item of candidates) {
+    const normalized = normalizeOriginPattern(item);
+    if (normalized) {
+      set.add(normalized);
+    }
+  }
+  return Array.from(set);
+}
+
+export function isCorsOriginAllowed(
+  requestOrigin: string | undefined,
+  allowedOrigins: string[]
+): boolean {
+  if (!requestOrigin) {
+    return false;
+  }
+  let parsedReq: URL;
+  try {
+    parsedReq = new URL(requestOrigin);
+  } catch {
+    return false;
+  }
+  if (parsedReq.protocol !== 'http:' && parsedReq.protocol !== 'https:') {
+    return false;
+  }
+  const normalizedReqOrigin = parsedReq.origin;
+
+  for (const pattern of allowedOrigins) {
+    if (pattern === normalizedReqOrigin) {
+      return true;
+    }
+    if (pattern.includes('://*.')) {
+      const match = pattern.match(/^(https?):\/\/\*\.([a-z0-9.-]+)(?::(\d+))?$/i);
+      if (match) {
+        const scheme = `${match[1].toLowerCase()}:`;
+        const baseDomain = match[2].toLowerCase();
+        const port = match[3] ?? '';
+        const reqHost = parsedReq.hostname.toLowerCase();
+        if (
+          parsedReq.protocol === scheme &&
+          parsedReq.port === port &&
+          reqHost.endsWith(`.${baseDomain}`) &&
+          reqHost.length > baseDomain.length + 1
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export const CONFIRMED_PRODUCTION_ORIGIN = 'https://pothsheba0.vercel.app';
+
 export function getServerConfig(): ServerConfig {
   const parsedPort = Number.parseInt(process.env.PORT ?? '3000', 10);
   const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
   const nodeEnv = (process.env.NODE_ENV ?? 'development').trim();
-  const isProduction = nodeEnv === 'production';
+  const vercelEnv = (process.env.VERCEL_ENV ?? '').trim().toLowerCase();
+  const isVercel = process.env.VERCEL === '1';
+  const isDevelopment = nodeEnv === 'development' || vercelEnv === 'development';
+  const isProduction =
+    nodeEnv === 'production' ||
+    vercelEnv === 'production' ||
+    (isVercel && !isDevelopment);
+  const blobToken = (process.env.BLOB_READ_WRITE_TOKEN ?? '').trim();
 
   return {
     port,
@@ -134,7 +231,13 @@ export function getServerConfig(): ServerConfig {
     databasePath: resolveSafeDatabasePath(process.env.DATABASE_PATH),
     uploadsDir: resolveSafeUploadsDir(process.env.UPLOADS_DIR),
     isProduction,
+    isVercel,
+    blobReadWriteToken: blobToken.length > 0 ? blobToken : null,
     sessionSecret: getSessionSecret(isProduction),
     sessionTtlSeconds: 60 * 60 * 12, // 12 hours
+    corsAllowedOrigins: parseCorsAllowedOrigins(
+      `${process.env.CORS_ALLOWED_ORIGINS ?? ''},${CONFIRMED_PRODUCTION_ORIGIN}`,
+      process.env.APP_URL
+    ),
   };
 }

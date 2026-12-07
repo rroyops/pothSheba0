@@ -29,7 +29,7 @@ function handleMaintenanceError(res: Response, err: unknown): void {
   res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
 }
 
-export function listAuthorityReportsHandler(req: Request, res: Response): void {
+export async function listAuthorityReportsHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -37,7 +37,7 @@ export function listAuthorityReportsHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const reports = listAuthorityReviewReports(db, req.authUser, {
+    const reports = await listAuthorityReviewReports(db, req.authUser, {
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       category_id: typeof req.query.category_id === 'string' ? req.query.category_id : undefined,
       q: typeof req.query.q === 'string' ? req.query.q : undefined,
@@ -48,7 +48,7 @@ export function listAuthorityReportsHandler(req: Request, res: Response): void {
   }
 }
 
-export function getAuthorityReportDetailHandler(req: Request, res: Response): void {
+export async function getAuthorityReportDetailHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -57,14 +57,17 @@ export function getAuthorityReportDetailHandler(req: Request, res: Response): vo
   try {
     const db = getDatabase();
     const reportId = typeof req.params.reportId === 'string' ? req.params.reportId : '';
-    const detail = getAuthorityReviewDetail(db, req.authUser, reportId);
+    const detail = await getAuthorityReviewDetail(db, req.authUser, reportId);
     res.status(200).json({ detail });
   } catch (err) {
     handleMaintenanceError(res, err);
   }
 }
 
-export function updateAuthorityReportDetailsHandler(req: Request, res: Response): void {
+export async function updateAuthorityReportDetailsHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -74,7 +77,7 @@ export function updateAuthorityReportDetailsHandler(req: Request, res: Response)
     const db = getDatabase();
     const reportId = typeof req.params.reportId === 'string' ? req.params.reportId : '';
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const detail = updateReportDetailsByAuthority(db, req.authUser, reportId, {
+    const detail = await updateReportDetailsByAuthority(db, req.authUser, reportId, {
       title: body.title,
       description: body.description,
       category_id: body.category_id,
@@ -88,7 +91,10 @@ export function updateAuthorityReportDetailsHandler(req: Request, res: Response)
   }
 }
 
-export function updateAuthorityReportStatusHandler(req: Request, res: Response): void {
+export async function updateAuthorityReportStatusHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -98,15 +104,18 @@ export function updateAuthorityReportStatusHandler(req: Request, res: Response):
     const db = getDatabase();
     const reportId = typeof req.params.reportId === 'string' ? req.params.reportId : '';
     const body = (req.body ?? {}) as Record<string, unknown>;
-    recordReportStatusChange(db, req.authUser, reportId, body.status, body.remarks);
-    const detail = getAuthorityReviewDetail(db, req.authUser, reportId);
+    await recordReportStatusChange(db, req.authUser, reportId, body.status, body.remarks);
+    const detail = await getAuthorityReviewDetail(db, req.authUser, reportId);
     res.status(200).json({ detail });
   } catch (err) {
     handleMaintenanceError(res, err);
   }
 }
 
-export function verifyAuthorityResolutionHandler(req: Request, res: Response): void {
+export async function verifyAuthorityResolutionHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -116,7 +125,7 @@ export function verifyAuthorityResolutionHandler(req: Request, res: Response): v
     const db = getDatabase();
     const reportId = typeof req.params.reportId === 'string' ? req.params.reportId : '';
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const detail = verifyReportResolution(db, req.authUser, reportId, {
+    const detail = await verifyReportResolution(db, req.authUser, reportId, {
       decision: body.decision,
       remarks: body.remarks,
     });
@@ -126,7 +135,7 @@ export function verifyAuthorityResolutionHandler(req: Request, res: Response): v
   }
 }
 
-export function listMaintenanceTeamsHandler(req: Request, res: Response): void {
+export async function listMaintenanceTeamsHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -134,14 +143,17 @@ export function listMaintenanceTeamsHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const teams = listAssignableMaintenanceTeams(db, req.authUser);
+    const teams = await listAssignableMaintenanceTeams(db, req.authUser);
     res.status(200).json({ teams });
   } catch (err) {
     handleMaintenanceError(res, err);
   }
 }
 
-export function listMaintenanceAssignmentsHandler(req: Request, res: Response): void {
+export async function listMaintenanceAssignmentsHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -149,7 +161,7 @@ export function listMaintenanceAssignmentsHandler(req: Request, res: Response): 
 
   try {
     const db = getDatabase();
-    const assignments = listMaintenanceAssignments(db, req.authUser, {
+    const assignments = await listMaintenanceAssignments(db, req.authUser, {
       assignment_status:
         typeof req.query.assignment_status === 'string'
           ? req.query.assignment_status
@@ -161,7 +173,10 @@ export function listMaintenanceAssignmentsHandler(req: Request, res: Response): 
   }
 }
 
-export function createMaintenanceAssignmentHandler(req: Request, res: Response): void {
+export async function createMaintenanceAssignmentHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -170,7 +185,7 @@ export function createMaintenanceAssignmentHandler(req: Request, res: Response):
   try {
     const db = getDatabase();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const assignment = createMaintenanceAssignment(db, req.authUser, {
+    const assignment = await createMaintenanceAssignment(db, req.authUser, {
       report_id: body.report_id,
       assigned_to: body.assigned_to,
       due_date: body.due_date,
@@ -182,7 +197,10 @@ export function createMaintenanceAssignmentHandler(req: Request, res: Response):
   }
 }
 
-export function submitMaintenanceUpdateHandler(req: Request, res: Response): void {
+export async function submitMaintenanceUpdateHandler(
+  req: Request,
+  res: Response
+): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -192,7 +210,7 @@ export function submitMaintenanceUpdateHandler(req: Request, res: Response): voi
     const db = getDatabase();
     const assignmentId = typeof req.params.assignmentId === 'string' ? req.params.assignmentId : '';
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const assignment = submitMaintenanceUpdate(db, req.authUser, assignmentId, {
+    const assignment = await submitMaintenanceUpdate(db, req.authUser, assignmentId, {
       update_type: body.update_type,
       remarks: body.remarks,
     });

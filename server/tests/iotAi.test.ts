@@ -43,10 +43,10 @@ async function startIsolatedIotAiServer() {
   process.env.SESSION_SECRET = 'pothsheba_iot_ai_test_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -63,7 +63,7 @@ async function startIsolatedIotAiServer() {
     dbPath: process.env.DATABASE_PATH,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -404,37 +404,37 @@ test('FR11-FR13 IoT registry, ingestion security, simulation labeling & RBAC', a
 
 test('FR15-FR17 AI Analysis service handles Gemini success, rate-limit retries, malformed output, fallback, deduplication, and SRS table separation', async () => {
   const db = createDatabaseConnection(':memory:');
-  runMigrations(db);
+  await runMigrations(db);
 
   try {
     // Verify problem_reports has NO severity/priority columns (SRS separation)
-    const reportCols = db.prepare(`PRAGMA table_info(problem_reports)`).all() as Array<{ name: string }>;
+    const reportCols = await db.all<{ name: string }>(`PRAGMA table_info(problem_reports)`);
     assert.equal(
       reportCols.some((c) => c.name === 'severity_level' || c.name === 'priority_score'),
       false
     );
 
     // Seed citizen, location, report, simulated sensor, and reading
-    db.prepare(
+    await db.run(
       `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
        VALUES ('usr_cit_1', 'Test Citizen', 'cit@test.bd', '+8801711111111', 'hash', 'citizen', 'active', '2026-01-01T00:00:00Z')`
-    ).run();
-    db.prepare(
+    );
+    await db.run(
       `INSERT INTO location_data (location_id, latitude, longitude, address, area_name)
        VALUES ('loc_rep_1', 23.8069, 90.3687, 'Begum Rokeya Sarani', 'Mirpur-10, Dhaka')`
-    ).run();
-    db.prepare(
+    );
+    await db.run(
       `INSERT INTO problem_reports (report_id, user_id, category_id, location_id, title, description, current_status, submitted_at)
        VALUES ('PS-2026-AI01', 'usr_cit_1', 'cat_waterlogging', 'loc_rep_1', 'Knee-deep waterlogging near hospital gate', 'Drainage blocked causing knee-deep water and heavy traffic near school.', 'submitted', '2026-01-01T01:00:00Z')`
-    ).run();
-    db.prepare(
+    );
+    await db.run(
       `INSERT INTO iot_sensors (sensor_id, location_id, sensor_type, source_type, sensor_status)
        VALUES ('SIM-AI-WL-01', 'loc_rep_1', 'water_depth', 'simulated_iot', 'online')`
-    ).run();
-    db.prepare(
+    );
+    await db.run(
       `INSERT INTO incoming_sensor_data (reading_id, sensor_id, report_id, data_type, value, unit, received_at)
        VALUES ('rd_ai_01', 'SIM-AI-WL-01', 'PS-2026-AI01', 'water_depth_cm', 38.5, 'cm', '2026-01-01T01:05:00Z')`
-    ).run();
+    );
 
     const actor: PublicUserAccount = {
       user_id: 'usr_iot_1',
@@ -532,7 +532,7 @@ test('FR15-FR17 AI Analysis service handles Gemini success, rate-limit retries, 
     assert.equal(legacyParsed.summary, 'Plain text pothole summary');
     assert.equal(legacyParsed.analysis_source, 'rule_based_fallback');
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

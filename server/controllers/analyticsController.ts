@@ -5,7 +5,7 @@ import {
   getAnalyticsSummary,
 } from '../services/analyticsGovernanceService.ts';
 
-export function getAnalyticsHandler(req: Request, res: Response): void {
+export async function getAnalyticsHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -13,7 +13,7 @@ export function getAnalyticsHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const analytics = getAnalyticsSummary(db, req.authUser, {
+    const analytics = await getAnalyticsSummary(db, req.authUser, {
       date_from: typeof req.query.date_from === 'string' ? req.query.date_from : undefined,
       date_to: typeof req.query.date_to === 'string' ? req.query.date_to : undefined,
       category_id: typeof req.query.category_id === 'string' ? req.query.category_id : undefined,

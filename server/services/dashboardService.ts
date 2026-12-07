@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../db/types.ts';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import type { BilingualText, PriorityLevel } from '../../src/types/domain.ts';
 import {
@@ -159,6 +159,7 @@ function mapReportItem(
   row: RawDashboardReportRow,
   targetPage: DashboardReportItemDto['target_page']
 ): DashboardReportItemDto {
+  const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
   return {
     kind: 'report',
     report_id: row.report_id,
@@ -168,44 +169,42 @@ function mapReportItem(
     current_status: row.current_status,
     submitted_at: row.submitted_at,
     area_name: row.area_name,
-    latitude: row.latitude,
-    longitude: row.longitude,
+    latitude: Number(row.latitude),
+    longitude: Number(row.longitude),
     severity_level: row.severity_level,
-    priority_score: row.priority_score,
-    priority_level: row.priority_score !== null ? getPriorityLevelFromScore(row.priority_score) : null,
+    priority_score: priorityScore,
+    priority_level: priorityScore !== null ? getPriorityLevelFromScore(priorityScore) : null,
     target_page: targetPage,
   };
 }
 
-export function getRoleDashboardOverview(
-  db: DatabaseSync,
+export async function getRoleDashboardOverview(
+  db: AppDatabase,
   actor: PublicUserAccount
-): DashboardOverviewDto {
+): Promise<DashboardOverviewDto> {
   if (!ALL_SRS_ROLES.includes(actor.role)) {
     throw new DashboardServiceError(403, 'FORBIDDEN_ROLE', 'Invalid user role for dashboard access.');
   }
 
   switch (actor.role) {
     case 'citizen': {
-      const stats = db
-        .prepare(
+      const [stats, rows] = await Promise.all([
+        db.get<{
+          total_reports: number;
+          open_reports: number;
+          active_reports: number;
+          resolved_reports: number;
+        }>(
           `SELECT
              COUNT(*) AS total_reports,
              COALESCE(SUM(CASE WHEN current_status IN ('submitted', 'validated', 'under_review') THEN 1 ELSE 0 END), 0) AS open_reports,
              COALESCE(SUM(CASE WHEN current_status IN ('assigned', 'in_progress') THEN 1 ELSE 0 END), 0) AS active_reports,
              COALESCE(SUM(CASE WHEN current_status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_reports
            FROM problem_reports
-           WHERE user_id = ?`
-        )
-        .get(actor.user_id) as {
-        total_reports: number;
-        open_reports: number;
-        active_reports: number;
-        resolved_reports: number;
-      };
-
-      const rows = db
-        .prepare(
+           WHERE user_id = ?`,
+          actor.user_id
+        ),
+        db.all<RawDashboardReportRow>(
           `SELECT
              r.report_id, r.title, r.category_id, c.category_name, r.current_status, r.submitted_at,
              l.area_name, l.latitude, l.longitude,
@@ -217,14 +216,15 @@ export function getRoleDashboardOverview(
              SELECT a2.analysis_id
              FROM ai_analysis_records a2
              WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+             ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
              LIMIT 1
            )
            WHERE r.user_id = ?
-           ORDER BY r.submitted_at DESC, r.rowid DESC
-           LIMIT 8`
-        )
-        .all(actor.user_id) as unknown as RawDashboardReportRow[];
+           ORDER BY r.submitted_at DESC, r.report_id DESC
+           LIMIT 8`,
+          actor.user_id
+        ),
+      ]);
 
       return {
         role: actor.role,
@@ -258,35 +258,29 @@ export function getRoleDashboardOverview(
     }
 
     case 'municipal_authority': {
-      const reportStats = db
-        .prepare(
+      const [reportStats, maintStats, rows] = await Promise.all([
+        db.get<{
+          total_reports: number;
+          awaiting_assignment: number;
+          resolved_reports: number;
+        }>(
           `SELECT
              COUNT(*) AS total_reports,
              COALESCE(SUM(CASE WHEN current_status IN ('submitted', 'validated', 'under_review') THEN 1 ELSE 0 END), 0) AS awaiting_assignment,
              COALESCE(SUM(CASE WHEN current_status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_reports
            FROM problem_reports`
-        )
-        .get() as {
-        total_reports: number;
-        awaiting_assignment: number;
-        resolved_reports: number;
-      };
-
-      const maintStats = db
-        .prepare(
+        ),
+        db.get<{
+          active_assignments: number;
+          awaiting_verification: number;
+        }>(
           `SELECT
              COALESCE(SUM(CASE WHEN ma.assignment_status IN ('pending', 'accepted', 'in_progress') THEN 1 ELSE 0 END), 0) AS active_assignments,
              COALESCE(SUM(CASE WHEN ma.assignment_status = 'completed' AND r.current_status != 'resolved' THEN 1 ELSE 0 END), 0) AS awaiting_verification
            FROM maintenance_assignments ma
            JOIN problem_reports r ON r.report_id = ma.report_id`
-        )
-        .get() as {
-        active_assignments: number;
-        awaiting_verification: number;
-      };
-
-      const rows = db
-        .prepare(
+        ),
+        db.all<RawDashboardReportRow>(
           `SELECT
              r.report_id, r.title, r.category_id, c.category_name, r.current_status, r.submitted_at,
              l.area_name, l.latitude, l.longitude,
@@ -298,17 +292,17 @@ export function getRoleDashboardOverview(
              SELECT a2.analysis_id
              FROM ai_analysis_records a2
              WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+             ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
              LIMIT 1
            )
            ORDER BY
              CASE WHEN r.current_status IN ('resolved', 'rejected') THEN 1 ELSE 0 END ASC,
              COALESCE(a.priority_score, 0) DESC,
              r.submitted_at DESC,
-             r.rowid DESC
+             r.report_id DESC
            LIMIT 8`
-        )
-        .all() as unknown as RawDashboardReportRow[];
+        ),
+      ]);
 
       return {
         role: actor.role,
@@ -343,8 +337,14 @@ export function getRoleDashboardOverview(
     }
 
     case 'maintenance_team': {
-      const taskStats = db
-        .prepare(
+      const [taskStats, rows] = await Promise.all([
+        db.get<{
+          total_assigned: number;
+          pending_inspection: number;
+          in_progress_tasks: number;
+          completed_tasks: number;
+          verified_resolved: number;
+        }>(
           `SELECT
              COUNT(*) AS total_assigned,
              COALESCE(SUM(CASE WHEN ma.assignment_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_inspection,
@@ -353,18 +353,25 @@ export function getRoleDashboardOverview(
              COALESCE(SUM(CASE WHEN ma.assignment_status = 'completed' AND r.current_status = 'resolved' THEN 1 ELSE 0 END), 0) AS verified_resolved
            FROM maintenance_assignments ma
            JOIN problem_reports r ON r.report_id = ma.report_id
-           WHERE ma.assigned_to = ?`
-        )
-        .get(actor.user_id) as {
-        total_assigned: number;
-        pending_inspection: number;
-        in_progress_tasks: number;
-        completed_tasks: number;
-        verified_resolved: number;
-      };
-
-      const rows = db
-        .prepare(
+           WHERE ma.assigned_to = ?`,
+          actor.user_id
+        ),
+        db.all<{
+          assignment_id: string;
+          report_id: string;
+          assignment_status: AssignmentStatusValue;
+          assigned_at: string;
+          due_date: string;
+          title: string;
+          category_id: string;
+          category_name: string;
+          report_status: ReportStatusValue;
+          area_name: string;
+          latitude: number;
+          longitude: number;
+          severity_level: SeverityLevelValue | null;
+          priority_score: number | null;
+        }>(
           `SELECT
              ma.assignment_id, ma.report_id, ma.assignment_status, ma.assigned_at, ma.due_date,
              r.title, r.category_id, c.category_name, r.current_status AS report_status,
@@ -378,7 +385,7 @@ export function getRoleDashboardOverview(
              SELECT a2.analysis_id
              FROM ai_analysis_records a2
              WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+             ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
              LIMIT 1
            )
            WHERE ma.assigned_to = ?
@@ -386,25 +393,11 @@ export function getRoleDashboardOverview(
              CASE WHEN ma.assignment_status = 'completed' THEN 1 ELSE 0 END ASC,
              ma.due_date ASC,
              ma.assigned_at DESC,
-             ma.rowid DESC
-           LIMIT 8`
-        )
-        .all(actor.user_id) as unknown as Array<{
-        assignment_id: string;
-        report_id: string;
-        assignment_status: AssignmentStatusValue;
-        assigned_at: string;
-        due_date: string;
-        title: string;
-        category_id: string;
-        category_name: string;
-        report_status: ReportStatusValue;
-        area_name: string;
-        latitude: number;
-        longitude: number;
-        severity_level: SeverityLevelValue | null;
-        priority_score: number | null;
-      }>;
+             ma.assignment_id DESC
+           LIMIT 8`,
+          actor.user_id
+        ),
+      ]);
 
       return {
         role: actor.role,
@@ -434,32 +427,38 @@ export function getRoleDashboardOverview(
             fr_ref: 'FR26',
           },
         ],
-        items: rows.map((row) => ({
-          kind: 'assignment',
-          assignment_id: row.assignment_id,
-          report_id: row.report_id,
-          title: row.title,
-          category_id: row.category_id,
-          category_name: resolveCategoryName(row.category_id, row.category_name),
-          assignment_status: row.assignment_status,
-          report_status: row.report_status,
-          assigned_at: row.assigned_at,
-          due_date: row.due_date,
-          area_name: row.area_name,
-          latitude: row.latitude,
-          longitude: row.longitude,
-          severity_level: row.severity_level,
-          priority_score: row.priority_score,
-          priority_level:
-            row.priority_score !== null ? getPriorityLevelFromScore(row.priority_score) : null,
-          target_page: 'maintenance_queue',
-        })),
+        items: rows.map((row) => {
+          const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
+          return {
+            kind: 'assignment',
+            assignment_id: row.assignment_id,
+            report_id: row.report_id,
+            title: row.title,
+            category_id: row.category_id,
+            category_name: resolveCategoryName(row.category_id, row.category_name),
+            assignment_status: row.assignment_status,
+            report_status: row.report_status,
+            assigned_at: row.assigned_at,
+            due_date: row.due_date,
+            area_name: row.area_name,
+            latitude: Number(row.latitude),
+            longitude: Number(row.longitude),
+            severity_level: row.severity_level,
+            priority_score: priorityScore,
+            priority_level:
+              priorityScore !== null ? getPriorityLevelFromScore(priorityScore) : null,
+            target_page: 'maintenance_queue',
+          };
+        }),
       };
     }
 
     case 'traffic_safety': {
-      const monitoringStats = db
-        .prepare(
+      const [monitoringStats, sensorStats, alertStats, rows] = await Promise.all([
+        db.get<{
+          waterlogging_reports: number;
+          hazard_high_risk: number;
+        }>(
           `SELECT
              COALESCE(SUM(CASE WHEN r.category_id = 'cat_waterlogging' THEN 1 ELSE 0 END), 0) AS waterlogging_reports,
              COALESCE(SUM(CASE WHEN r.category_id = 'cat_hazard' OR a.severity_level IN ('high', 'critical') THEN 1 ELSE 0 END), 0) AS hazard_high_risk
@@ -468,39 +467,28 @@ export function getRoleDashboardOverview(
              SELECT a2.analysis_id
              FROM ai_analysis_records a2
              WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+             ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
              LIMIT 1
            )`
-        )
-        .get() as {
-        waterlogging_reports: number;
-        hazard_high_risk: number;
-      };
-
-      const sensorStats = db
-        .prepare(
+        ),
+        db.get<{
+          total_sensors: number;
+          online_sensors: number;
+          simulated_sensors: number;
+        }>(
           `SELECT
              COUNT(*) AS total_sensors,
              COALESCE(SUM(CASE WHEN sensor_status = 'online' THEN 1 ELSE 0 END), 0) AS online_sensors,
              COALESCE(SUM(CASE WHEN source_type = 'simulated_iot' THEN 1 ELSE 0 END), 0) AS simulated_sensors
            FROM iot_sensors`
-        )
-        .get() as {
-        total_sensors: number;
-        online_sensors: number;
-        simulated_sensors: number;
-      };
-
-      const alertStats = db
-        .prepare(
+        ),
+        db.get<{ unread_alerts: number }>(
           `SELECT COUNT(*) AS unread_alerts
            FROM alert_records
-           WHERE user_id = ? AND is_read = 0`
-        )
-        .get(actor.user_id) as { unread_alerts: number };
-
-      const rows = db
-        .prepare(
+           WHERE user_id = ? AND is_read = 0`,
+          actor.user_id
+        ),
+        db.all<RawDashboardReportRow>(
           `SELECT
              r.report_id, r.title, r.category_id, c.category_name, r.current_status, r.submitted_at,
              l.area_name, l.latitude, l.longitude,
@@ -512,17 +500,17 @@ export function getRoleDashboardOverview(
              SELECT a2.analysis_id
              FROM ai_analysis_records a2
              WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
+             ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
              LIMIT 1
            )
            ORDER BY
              CASE WHEN r.category_id IN ('cat_waterlogging', 'cat_hazard') OR a.severity_level IN ('high', 'critical') THEN 0 ELSE 1 END ASC,
              COALESCE(a.priority_score, 0) DESC,
              r.submitted_at DESC,
-             r.rowid DESC
+             r.report_id DESC
            LIMIT 8`
-        )
-        .all() as unknown as RawDashboardReportRow[];
+        ),
+      ]);
 
       return {
         role: actor.role,
@@ -558,60 +546,54 @@ export function getRoleDashboardOverview(
     }
 
     case 'administrator': {
-      const reportStats = db
-        .prepare(
-          `SELECT
-             COUNT(*) AS total_reports,
-             COALESCE(SUM(CASE WHEN current_status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_reports
-           FROM problem_reports`
-        )
-        .get() as { total_reports: number; resolved_reports: number };
-
-      const userStats = db
-        .prepare(
-          `SELECT
-             COUNT(*) AS total_users,
-             COALESCE(SUM(CASE WHEN account_status = 'active' THEN 1 ELSE 0 END), 0) AS active_users
-           FROM user_accounts`
-        )
-        .get() as { total_users: number; active_users: number };
-
-      const sensorStats = db
-        .prepare(
-          `SELECT
-             COUNT(*) AS total_sensors,
-             COALESCE(SUM(CASE WHEN sensor_status = 'online' THEN 1 ELSE 0 END), 0) AS online_sensors,
-             COALESCE(SUM(CASE WHEN source_type = 'simulated_iot' THEN 1 ELSE 0 END), 0) AS simulated_sensors
-           FROM iot_sensors`
-        )
-        .get() as { total_sensors: number; online_sensors: number; simulated_sensors: number };
-
-      const historyStats = db
-        .prepare(`SELECT COUNT(*) AS total_history_records FROM report_history`)
-        .get() as { total_history_records: number };
-
-      const governanceCount = countGovernanceAuditEntries(db);
-
-      const rows = db
-        .prepare(
-          `SELECT
-             r.report_id, r.title, r.category_id, c.category_name, r.current_status, r.submitted_at,
-             l.area_name, l.latitude, l.longitude,
-             a.severity_level, a.priority_score
-           FROM problem_reports r
-           JOIN categories c ON c.category_id = r.category_id
-           JOIN location_data l ON l.location_id = r.location_id
-           LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-             SELECT a2.analysis_id
-             FROM ai_analysis_records a2
-             WHERE a2.report_id = r.report_id
-             ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-             LIMIT 1
-           )
-           ORDER BY r.submitted_at DESC, r.rowid DESC
-           LIMIT 8`
-        )
-        .all() as unknown as RawDashboardReportRow[];
+      const [reportStats, userStats, sensorStats, historyStats, governanceCount, rows] =
+        await Promise.all([
+          db.get<{ total_reports: number; resolved_reports: number }>(
+            `SELECT
+               COUNT(*) AS total_reports,
+               COALESCE(SUM(CASE WHEN current_status = 'resolved' THEN 1 ELSE 0 END), 0) AS resolved_reports
+             FROM problem_reports`
+          ),
+          db.get<{ total_users: number; active_users: number }>(
+            `SELECT
+               COUNT(*) AS total_users,
+               COALESCE(SUM(CASE WHEN account_status = 'active' THEN 1 ELSE 0 END), 0) AS active_users
+             FROM user_accounts`
+          ),
+          db.get<{
+            total_sensors: number;
+            online_sensors: number;
+            simulated_sensors: number;
+          }>(
+            `SELECT
+               COUNT(*) AS total_sensors,
+               COALESCE(SUM(CASE WHEN sensor_status = 'online' THEN 1 ELSE 0 END), 0) AS online_sensors,
+               COALESCE(SUM(CASE WHEN source_type = 'simulated_iot' THEN 1 ELSE 0 END), 0) AS simulated_sensors
+             FROM iot_sensors`
+          ),
+          db.get<{ total_history_records: number }>(
+            `SELECT COUNT(*) AS total_history_records FROM report_history`
+          ),
+          countGovernanceAuditEntries(db),
+          db.all<RawDashboardReportRow>(
+            `SELECT
+               r.report_id, r.title, r.category_id, c.category_name, r.current_status, r.submitted_at,
+               l.area_name, l.latitude, l.longitude,
+               a.severity_level, a.priority_score
+             FROM problem_reports r
+             JOIN categories c ON c.category_id = r.category_id
+             JOIN location_data l ON l.location_id = r.location_id
+             LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+               SELECT a2.analysis_id
+               FROM ai_analysis_records a2
+               WHERE a2.report_id = r.report_id
+               ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+               LIMIT 1
+             )
+             ORDER BY r.submitted_at DESC, r.report_id DESC
+             LIMIT 8`
+          ),
+        ]);
 
       return {
         role: actor.role,
@@ -650,30 +632,38 @@ export function getRoleDashboardOverview(
     }
 
     case 'iot_data_team': {
-      const sensorStats = db
-        .prepare(
+      const [sensorStats, readingStats, aiStats, sensorRows] = await Promise.all([
+        db.get<{
+          total_sensors: number;
+          online_sensors: number;
+          simulated_sensors: number;
+        }>(
           `SELECT
              COUNT(*) AS total_sensors,
              COALESCE(SUM(CASE WHEN sensor_status = 'online' THEN 1 ELSE 0 END), 0) AS online_sensors,
              COALESCE(SUM(CASE WHEN source_type = 'simulated_iot' THEN 1 ELSE 0 END), 0) AS simulated_sensors
            FROM iot_sensors`
-        )
-        .get() as {
-        total_sensors: number;
-        online_sensors: number;
-        simulated_sensors: number;
-      };
-
-      const readingStats = db
-        .prepare(`SELECT COUNT(*) AS total_readings FROM incoming_sensor_data`)
-        .get() as { total_readings: number };
-
-      const aiStats = db
-        .prepare(`SELECT COUNT(*) AS total_analyses FROM ai_analysis_records`)
-        .get() as { total_analyses: number };
-
-      const sensorRows = db
-        .prepare(
+        ),
+        db.get<{ total_readings: number }>(
+          `SELECT COUNT(*) AS total_readings FROM incoming_sensor_data`
+        ),
+        db.get<{ total_analyses: number }>(
+          `SELECT COUNT(*) AS total_analyses FROM ai_analysis_records`
+        ),
+        db.all<{
+          sensor_id: string;
+          sensor_type: SensorTypeValue;
+          source_type: SensorSourceTypeValue;
+          sensor_status: SensorStatusValue;
+          area_name: string;
+          latitude: number;
+          longitude: number;
+          last_reading_id: string | null;
+          last_data_type: string | null;
+          last_value: number | null;
+          last_unit: string | null;
+          last_received_at: string | null;
+        }>(
           `SELECT
              s.sensor_id,
              s.sensor_type,
@@ -693,26 +683,13 @@ export function getRoleDashboardOverview(
              SELECT d2.reading_id
              FROM incoming_sensor_data d2
              WHERE d2.sensor_id = s.sensor_id
-             ORDER BY d2.received_at DESC, d2.rowid DESC
+             ORDER BY d2.received_at DESC, d2.reading_id DESC
              LIMIT 1
            )
            ORDER BY s.sensor_status ASC, s.sensor_id ASC
            LIMIT 8`
-        )
-        .all() as unknown as Array<{
-        sensor_id: string;
-        sensor_type: SensorTypeValue;
-        source_type: SensorSourceTypeValue;
-        sensor_status: SensorStatusValue;
-        area_name: string;
-        latitude: number;
-        longitude: number;
-        last_reading_id: string | null;
-        last_data_type: string | null;
-        last_value: number | null;
-        last_unit: string | null;
-        last_received_at: string | null;
-      }>;
+        ),
+      ]);
 
       return {
         role: actor.role,
@@ -752,8 +729,8 @@ export function getRoleDashboardOverview(
           is_simulated: row.source_type === 'simulated_iot',
           telemetry_origin: getTelemetryOrigin(row.source_type),
           area_name: row.area_name,
-          latitude: row.latitude,
-          longitude: row.longitude,
+          latitude: Number(row.latitude),
+          longitude: Number(row.longitude),
           last_reading:
             row.last_reading_id &&
             row.last_data_type &&
@@ -763,7 +740,7 @@ export function getRoleDashboardOverview(
               ? {
                   reading_id: row.last_reading_id,
                   data_type: row.last_data_type,
-                  value: row.last_value,
+                  value: Number(row.last_value),
                   unit: row.last_unit,
                   received_at: row.last_received_at,
                 }

@@ -16,6 +16,7 @@ import trafficHazardImg from '../../assets/images/contextual_traffic_hazard_1796
 import waterloggingImg from '../../assets/images/contextual_waterlogging_1796552860126.jpg';
 import {
   ALLOWED_EVIDENCE_MIME_TYPES,
+  MAX_EVIDENCE_BATCH_BYTES,
   MAX_EVIDENCE_FILES_PER_REPORT,
   MAX_EVIDENCE_SIZE_BYTES,
   validateCoordinates,
@@ -174,6 +175,12 @@ export function ReportIssuePage({ onNavigateToTrack }: ReportIssuePageProps) {
       accepted.push(file);
     }
 
+    const totalBatchBytes = [...files, ...accepted].reduce((sum, f) => sum + f.size, 0);
+    if (totalBatchBytes > MAX_EVIDENCE_BATCH_BYTES) {
+      setErrorMessage(t.reportForm.validation.EVIDENCE_BATCH_TOO_LARGE);
+      return;
+    }
+
     setFiles((prev) => [...prev, ...accepted]);
   };
 
@@ -221,6 +228,12 @@ export function ReportIssuePage({ onNavigateToTrack }: ReportIssuePageProps) {
 
     if (files.length > MAX_EVIDENCE_FILES_PER_REPORT) {
       setErrorMessage(t.reportForm.validation.TOO_MANY_EVIDENCE_FILES);
+      return;
+    }
+
+    const totalSubmitBytes = files.reduce((sum, f) => sum + f.size, 0);
+    if (totalSubmitBytes > MAX_EVIDENCE_BATCH_BYTES) {
+      setErrorMessage(t.reportForm.validation.EVIDENCE_BATCH_TOO_LARGE);
       return;
     }
 

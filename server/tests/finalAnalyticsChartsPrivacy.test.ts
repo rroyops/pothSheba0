@@ -40,10 +40,10 @@ async function startIsolatedServer() {
   process.env.SESSION_SECRET = 'pothsheba_final_charts_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(dbPath);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -60,7 +60,7 @@ async function startIsolatedServer() {
     dbPath,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -311,42 +311,44 @@ test('Final Operational Charts, Role Privacy Scoping, Granularity, Map Area Rank
   //    r2 submitted in 2026-10-08, r3 submitted in 2026-11-02, r4Unmapped submitted in 2026-11-15
   //    plus add AI analysis on r1 & r2 (leaving r3/r4 unclassified)
   const directDb = createDatabaseConnection(srv.dbPath);
-  directDb
-    .prepare(`UPDATE problem_reports SET submitted_at = '2026-10-05T09:00:00.000Z' WHERE report_id = ?`)
-    .run(r1);
-  directDb
-    .prepare(`UPDATE problem_reports SET submitted_at = '2026-10-08T10:00:00.000Z' WHERE report_id = ?`)
-    .run(r2);
-  directDb
-    .prepare(`UPDATE problem_reports SET submitted_at = '2026-11-02T11:00:00.000Z' WHERE report_id = ?`)
-    .run(r3);
-  directDb
-    .prepare(`UPDATE problem_reports SET submitted_at = '2026-11-15T12:00:00.000Z' WHERE report_id = ?`)
-    .run(r4Unmapped);
-  directDb
-    .prepare(
-      `UPDATE location_data
-       SET latitude = 51.5074, longitude = -0.1278
-       WHERE location_id = (SELECT location_id FROM problem_reports WHERE report_id = ?)`
-    )
-    .run(r4Unmapped);
-  directDb
-    .prepare(
-      `UPDATE report_history
-       SET changed_at = '2026-11-12T15:30:00.000Z'
-       WHERE report_id = ? AND new_status = 'resolved'`
-    )
-    .run(r1);
-  directDb
-    .prepare(
-      `INSERT INTO ai_analysis_records
-       (analysis_id, report_id, detected_problem, severity_level, confidence_score, priority_score, analyzed_at)
-       VALUES
-       ('ai_test_r1', ?, '["pothole"]', 'high', 0.91, 82, '2026-10-05T09:05:00.000Z'),
-       ('ai_test_r2', ?, '["waterlogging"]', 'critical', 0.95, 93, '2026-10-08T10:05:00.000Z')`
-    )
-    .run(r1, r2);
-  directDb.close();
+  await directDb.run(
+    `UPDATE problem_reports SET submitted_at = '2026-10-05T09:00:00.000Z' WHERE report_id = ?`,
+    r1
+  );
+  await directDb.run(
+    `UPDATE problem_reports SET submitted_at = '2026-10-08T10:00:00.000Z' WHERE report_id = ?`,
+    r2
+  );
+  await directDb.run(
+    `UPDATE problem_reports SET submitted_at = '2026-11-02T11:00:00.000Z' WHERE report_id = ?`,
+    r3
+  );
+  await directDb.run(
+    `UPDATE problem_reports SET submitted_at = '2026-11-15T12:00:00.000Z' WHERE report_id = ?`,
+    r4Unmapped
+  );
+  await directDb.run(
+    `UPDATE location_data
+     SET latitude = 51.5074, longitude = -0.1278
+     WHERE location_id = (SELECT location_id FROM problem_reports WHERE report_id = ?)`,
+    r4Unmapped
+  );
+  await directDb.run(
+    `UPDATE report_history
+     SET changed_at = '2026-11-12T15:30:00.000Z'
+     WHERE report_id = ? AND new_status = 'resolved'`,
+    r1
+  );
+  await directDb.run(
+    `INSERT INTO ai_analysis_records
+     (analysis_id, report_id, detected_problem, severity_level, confidence_score, priority_score, analyzed_at)
+     VALUES
+     ('ai_test_r1', ?, '["pothole"]', 'high', 0.91, 82, '2026-10-05T09:05:00.000Z'),
+     ('ai_test_r2', ?, '["waterlogging"]', 'critical', 0.95, 93, '2026-10-08T10:05:00.000Z')`,
+    r1,
+    r2
+  );
+  await directDb.close();
 
   // 8. Register physical + simulated IoT sensors and ingest readings
   const sPhysRes = await fetch(`${srv.baseUrl}/api/iot/sensors`, {

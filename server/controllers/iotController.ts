@@ -23,21 +23,29 @@ function handleIoTError(err: unknown, res: Response, next: NextFunction): void {
   next(err);
 }
 
-export function listSensorsHandler(req: Request, res: Response, next: NextFunction): void {
+export async function listSensorsHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
-    const sensors = listSensors(db, req.authUser!);
+    const sensors = await listSensors(db, req.authUser!);
     res.status(200).json({ sensors });
   } catch (err) {
     handleIoTError(err, res, next);
   }
 }
 
-export function registerSensorHandler(req: Request, res: Response, next: NextFunction): void {
+export async function registerSensorHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const sensor = registerSensor(db, req.authUser!, {
+    const sensor = await registerSensor(db, req.authUser!, {
       sensor_id: body.sensor_id,
       sensor_type: body.sensor_type,
       source_type: body.source_type,
@@ -53,33 +61,45 @@ export function registerSensorHandler(req: Request, res: Response, next: NextFun
   }
 }
 
-export function updateSensorStatusHandler(req: Request, res: Response, next: NextFunction): void {
+export async function updateSensorStatusHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const body = (req.body ?? {}) as Record<string, unknown>;
     const sensorId = typeof req.params.sensorId === 'string' ? req.params.sensorId : '';
-    const sensor = updateSensorStatus(db, req.authUser!, sensorId, body.sensor_status);
+    const sensor = await updateSensorStatus(db, req.authUser!, sensorId, body.sensor_status);
     res.status(200).json({ sensor });
   } catch (err) {
     handleIoTError(err, res, next);
   }
 }
 
-export function seedSimulatedSensorsHandler(req: Request, res: Response, next: NextFunction): void {
+export async function seedSimulatedSensorsHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
-    const result = seedSimulatedSensors(db, req.authUser!);
+    const result = await seedSimulatedSensors(db, req.authUser!);
     res.status(201).json(result);
   } catch (err) {
     handleIoTError(err, res, next);
   }
 }
 
-export function ingestReadingHandler(req: Request, res: Response, next: NextFunction): void {
+export async function ingestReadingHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const reading = ingestSensorReading(db, req.authUser!, {
+    const reading = await ingestSensorReading(db, req.authUser!, {
       sensor_id: body.sensor_id,
       report_id: body.report_id,
       reading_id: body.reading_id,
@@ -96,11 +116,15 @@ export function ingestReadingHandler(req: Request, res: Response, next: NextFunc
   }
 }
 
-export function simulateTelemetryHandler(req: Request, res: Response, next: NextFunction): void {
+export async function simulateTelemetryHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const readings = generateSimulatedTelemetry(db, req.authUser!, {
+    const readings = await generateSimulatedTelemetry(db, req.authUser!, {
       sensor_id: body.sensor_id,
       report_id: body.report_id,
     });
@@ -114,12 +138,16 @@ export function simulateTelemetryHandler(req: Request, res: Response, next: Next
   }
 }
 
-export function listReadingsHandler(req: Request, res: Response, next: NextFunction): void {
+export async function listReadingsHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const sensorId = typeof req.query.sensor_id === 'string' ? req.query.sensor_id : undefined;
     const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 50;
-    const readings = listSensorReadings(db, req.authUser!, {
+    const readings = await listSensorReadings(db, req.authUser!, {
       sensor_id: sensorId,
       limit: limitRaw,
     });

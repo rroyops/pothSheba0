@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { del, get as getBlob, put as putBlob } from '@vercel/blob';
 import {
   ALLOWED_EVIDENCE_MIME_TYPES,
   EVIDENCE_EXTENSION_BY_MIME,
@@ -10,6 +11,22 @@ import {
 type AllowedMime = (typeof ALLOWED_EVIDENCE_MIME_TYPES)[number];
 
 const SAFE_STORED_FILENAME_PATTERN = /^ev_[a-f0-9]{24}\.(jpg|png|webp|pdf)$/;
+
+function getConfiguredBlobToken(): string | null {
+  const token = (process.env.BLOB_READ_WRITE_TOKEN ?? '').trim();
+  return token.length > 0 ? token : null;
+}
+
+function getPreferredBlobAccess(): 'public' | 'private' {
+  const raw = (process.env.BLOB_ACCESS ?? '').trim().toLowerCase();
+  if (raw === 'public') return 'public';
+  if (raw === 'private') return 'private';
+  return 'private';
+}
+
+export function isBlobUrl(storedFilePath: string): boolean {
+  return /^https:\/\/[^/]*blob\.vercel-storage\.com\//i.test(storedFilePath);
+}
 
 export function verifyFileMagicBytes(mimeType: string, buffer: Buffer): boolean {
   if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
@@ -77,14 +94,11 @@ export function validateEvidenceBuffer(mimeType: string, buffer: Buffer): {
   return { valid: true };
 }
 
-export function saveValidatedEvidenceFile(
+export async function saveValidatedEvidenceFile(
   uploadsDir: string,
   mimeType: string,
   buffer: Buffer
-): string {
-  const baseDir = path.resolve(uploadsDir);
-  fs.mkdirSync(baseDir, { recursive: true });
-
+): Promise<string> {
   const normalizedMime = mimeType.trim().toLowerCase() as AllowedMime;
   const ext = EVIDENCE_EXTENSION_BY_MIME[normalizedMime];
   if (!ext) {
@@ -92,6 +106,51 @@ export function saveValidatedEvidenceFile(
   }
 
   const safeName = `ev_${crypto.randomBytes(12).toString('hex')}${ext}`;
+  const blobToken = getConfiguredBlobToken();
+
+  if (blobToken) {
+    const pathname = `evidence/${safeName}`;
+    const preferredAccess = getPreferredBlobAccess();
+    try {
+      const uploaded = await putBlob(pathname, buffer, {
+        access: preferredAccess,
+        contentType: normalizedMime,
+        addRandomSuffix: false,
+        token: blobToken,
+      });
+      return uploaded.url;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (
+        preferredAccess === 'private' &&
+        !process.env.BLOB_ACCESS &&
+        /public store|cannot use private access|access/i.test(message)
+      ) {
+        const uploaded = await putBlob(pathname, buffer, {
+          access: 'public',
+          contentType: normalizedMime,
+          addRandomSuffix: false,
+          token: blobToken,
+        });
+        return uploaded.url;
+      }
+      throw err;
+    }
+  }
+
+  const isVercelDeploymentRuntime =
+    process.env.VERCEL === '1' &&
+    process.env.NODE_ENV !== 'development' &&
+    process.env.VERCEL_ENV !== 'development';
+
+  if (isVercelDeploymentRuntime) {
+    throw new Error(
+      'BLOB_READ_WRITE_TOKEN environment variable must be configured for persistent evidence storage on Vercel.'
+    );
+  }
+
+  const baseDir = path.resolve(uploadsDir);
+  fs.mkdirSync(baseDir, { recursive: true });
   const targetPath = path.resolve(baseDir, safeName);
 
   if (!targetPath.startsWith(baseDir + path.sep)) {
@@ -116,10 +175,78 @@ export function resolveEvidenceFilePath(uploadsDir: string, storedFilePath: stri
   return resolved;
 }
 
-export function deleteStoredFilesQuietly(uploadsDir: string, fileNames: string[]): void {
-  for (const name of fileNames) {
+export function extractEvidenceDownloadName(storedFilePath: string): string {
+  if (isBlobUrl(storedFilePath)) {
     try {
-      const target = resolveEvidenceFilePath(uploadsDir, name);
+      const pathname = new URL(storedFilePath).pathname;
+      const candidate = path.basename(pathname);
+      if (SAFE_STORED_FILENAME_PATTERN.test(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  return path.basename(storedFilePath);
+}
+
+async function readStreamToBuffer(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) chunks.push(value);
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+}
+
+export async function readStoredEvidenceBuffer(
+  uploadsDir: string,
+  storedFilePath: string
+): Promise<Buffer | null> {
+  if (isBlobUrl(storedFilePath)) {
+    const blobToken = getConfiguredBlobToken();
+    const isPublicBlobHost = /\.public\.blob\.vercel-storage\.com/i.test(storedFilePath);
+    if (blobToken) {
+      const access = isPublicBlobHost ? 'public' : 'private';
+      const result = await getBlob(storedFilePath, {
+        access,
+        token: blobToken,
+      });
+      if (!result || result.statusCode !== 200 || !result.stream) {
+        return null;
+      }
+      return readStreamToBuffer(result.stream);
+    }
+
+    if (isPublicBlobHost) {
+      const res = await fetch(storedFilePath);
+      if (!res.ok) return null;
+      return Buffer.from(await res.arrayBuffer());
+    }
+    return null;
+  }
+
+  const absolutePath = resolveEvidenceFilePath(uploadsDir, storedFilePath);
+  if (!fs.existsSync(absolutePath)) {
+    return null;
+  }
+  return fs.readFileSync(absolutePath);
+}
+
+export async function deleteStoredFilesQuietly(
+  uploadsDir: string,
+  fileNamesOrUrls: string[]
+): Promise<void> {
+  const blobToken = getConfiguredBlobToken();
+  for (const item of fileNamesOrUrls) {
+    try {
+      if (isBlobUrl(item) && blobToken) {
+        await del(item, { token: blobToken });
+        continue;
+      }
+      const target = resolveEvidenceFilePath(uploadsDir, item);
       if (fs.existsSync(target)) {
         fs.unlinkSync(target);
       }

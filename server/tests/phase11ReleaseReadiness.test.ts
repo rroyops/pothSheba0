@@ -79,11 +79,11 @@ test('Phase 11 Capstone Demo Sequence: full 10-step dry run succeeds end-to-end 
   process.env.SESSION_SECRET = 'pothsheba_phase11_capstone_demo_secret_0123456789';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   resetSessionRevocationCacheForTests();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp({
     rateLimits: {
@@ -350,7 +350,7 @@ test('Phase 11 Capstone Demo Sequence: full 10-step dry run succeeds end-to-end 
     assert.ok(alertsRes.alerts.length > 0, 'Authority inbox should contain workflow/threshold alerts');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     resetSessionRevocationCacheForTests();
     if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
     else process.env.DATABASE_PATH = prevDbPath;

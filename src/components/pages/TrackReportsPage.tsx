@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {
   ALL_REPORT_STATUSES,
+  MAX_EVIDENCE_BATCH_BYTES,
   MAX_EVIDENCE_FILES_PER_REPORT,
   validateEvidenceMetadata,
 } from '../../../shared/validation';
@@ -193,6 +194,12 @@ export function TrackReportsPage({ currentUser, initialReportId }: TrackReportsP
         setErrorMessage(t.reportForm.validation[code] ?? t.reportForm.validation.DEFAULT);
         return;
       }
+    }
+
+    const totalBatchBytes = picked.reduce((sum, f) => sum + f.size, 0);
+    if (totalBatchBytes > MAX_EVIDENCE_BATCH_BYTES) {
+      setErrorMessage(t.reportForm.validation.EVIDENCE_BATCH_TOO_LARGE);
+      return;
     }
 
     setUploadingEvidence(true);

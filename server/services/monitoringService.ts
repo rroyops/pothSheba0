@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../db/types.ts';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import {
   classifyHazardSensorLevel,
@@ -202,7 +202,10 @@ interface RawMapReportRow {
 function mapRawSmartMapReport(row: RawMapReportRow): SmartMapReportDto {
   const catMeta = getBilingualCategoryMeta(row.category_id);
   const parsedAi = row.detected_problem ? parseStoredDetectedProblem(row.detected_problem) : null;
-  const coordCheck = validateCoordinates(row.latitude, row.longitude, {
+  const latitude = Number(row.latitude);
+  const longitude = Number(row.longitude);
+  const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
+  const coordCheck = validateCoordinates(latitude, longitude, {
     requireBangladeshBounds: true,
   });
 
@@ -216,19 +219,19 @@ function mapRawSmartMapReport(row: RawMapReportRow): SmartMapReportDto {
     submitted_at: row.submitted_at,
     location: {
       location_id: row.location_id,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude,
+      longitude,
       address: row.address,
       area_name: row.area_name,
     },
-    evidence_count: row.evidence_count,
+    evidence_count: Number(row.evidence_count ?? 0),
     latest_analysis:
-      row.analysis_id && row.severity_level && row.priority_score !== null && row.analyzed_at
+      row.analysis_id && row.severity_level && priorityScore !== null && row.analyzed_at
         ? {
             analysis_id: row.analysis_id,
             severity_level: row.severity_level,
-            priority_score: row.priority_score,
-            priority_level: getPriorityLevelFromScore(row.priority_score),
+            priority_score: priorityScore,
+            priority_level: getPriorityLevelFromScore(priorityScore),
             analysis_source: parsedAi?.analysis_source ?? 'rule_based_fallback',
             analyzed_at: row.analyzed_at,
           }
@@ -242,8 +245,8 @@ function mapRawSmartMapReport(row: RawMapReportRow): SmartMapReportDto {
   };
 }
 
-function queryFilteredReports(
-  db: DatabaseSync,
+async function queryFilteredReports(
+  db: AppDatabase,
   filters?: {
     category_id?: string;
     severity?: string;
@@ -253,7 +256,7 @@ function queryFilteredReports(
     date_to?: string;
     q?: string;
   }
-): SmartMapReportDto[] {
+): Promise<SmartMapReportDto[]> {
   const conditions: string[] = [];
   const params: Array<string> = [];
 
@@ -309,35 +312,34 @@ function queryFilteredReports(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const rows = db
-    .prepare(
-      `SELECT
-         r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
-         l.location_id, l.latitude, l.longitude, l.address, l.area_name,
-         c.category_name, c.description AS category_description,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
-         a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN categories c ON c.category_id = r.category_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id
-         FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       ${whereClause}
-       ORDER BY r.submitted_at DESC`
-    )
-    .all(...params) as unknown as RawMapReportRow[];
+  const rows = await db.all<RawMapReportRow>(
+    `SELECT
+       r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
+       l.location_id, l.latitude, l.longitude, l.address, l.area_name,
+       c.category_name, c.description AS category_description,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
+       a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN categories c ON c.category_id = r.category_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id
+       FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     ${whereClause}
+     ORDER BY r.submitted_at DESC`,
+    ...params
+  );
 
   return rows.map(mapRawSmartMapReport);
 }
 
 // Public-safe Smart Map read (FR20 & FR21) — explicitly excludes reporter PII (user_id, email, phone, full_name)
-export function getSmartMapData(
-  db: DatabaseSync,
+export async function getSmartMapData(
+  db: AppDatabase,
   filters?: {
     category_id?: string;
     severity?: string;
@@ -347,8 +349,8 @@ export function getSmartMapData(
     date_to?: string;
     q?: string;
   }
-): SmartMapResponseDto {
-  const reports = queryFilteredReports(db, filters);
+): Promise<SmartMapResponseDto> {
+  const reports = await queryFilteredReports(db, filters);
   const mappedReports: SmartMapReportDto[] = [];
   const unmappedReports: SmartMapReportDto[] = [];
   const areaBuckets = new Map<string, AffectedAreaSummaryDto>();
@@ -412,21 +414,19 @@ export function getSmartMapData(
     areaBuckets.set(areaKey, existingArea);
   }
 
-  const availableAreaRows = db
-    .prepare(
-      `SELECT DISTINCT l.area_name
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       ORDER BY l.area_name ASC`
-    )
-    .all() as Array<{ area_name: string }>;
+  const availableAreaRows = await db.all<{ area_name: string }>(
+    `SELECT DISTINCT l.area_name
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     ORDER BY l.area_name ASC`
+  );
 
   const affectedAreas = Array.from(areaBuckets.values()).sort(
     (a, b) => b.total_reports - a.total_reports || a.area_name.localeCompare(b.area_name)
   );
 
   return {
-    categories: listCategories(db),
+    categories: await listCategories(db),
     availableAreas: availableAreaRows.map((row) => row.area_name),
     affectedAreas,
     mappedReports,
@@ -458,38 +458,40 @@ interface RawMonitoringSensorRow {
   last_received_at: string | null;
 }
 
-function querySensorsByTypes(
-  db: DatabaseSync,
+async function querySensorsByTypes(
+  db: AppDatabase,
   sensorTypes: SensorTypeValue[]
-): MonitoringSensorDto[] {
+): Promise<MonitoringSensorDto[]> {
   const placeholders = sensorTypes.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT
-         s.sensor_id, s.sensor_type, s.source_type, s.sensor_status,
-         l.area_name, l.address, l.latitude, l.longitude,
-         lr.reading_id AS last_reading_id,
-         lr.report_id AS last_report_id,
-         lr.data_type AS last_data_type,
-         lr.value AS last_value,
-         lr.unit AS last_unit,
-         lr.received_at AS last_received_at
-       FROM iot_sensors s
-       JOIN location_data l ON l.location_id = s.location_id
-       LEFT JOIN incoming_sensor_data lr ON lr.reading_id = (
-         SELECT d.reading_id
-         FROM incoming_sensor_data d
-         WHERE d.sensor_id = s.sensor_id
-         ORDER BY d.received_at DESC, d.rowid DESC
-         LIMIT 1
-       )
-       WHERE s.sensor_type IN (${placeholders})
-       ORDER BY s.sensor_id ASC`
-    )
-    .all(...sensorTypes) as unknown as RawMonitoringSensorRow[];
+  const rows = await db.all<RawMonitoringSensorRow>(
+    `SELECT
+       s.sensor_id, s.sensor_type, s.source_type, s.sensor_status,
+       l.area_name, l.address, l.latitude, l.longitude,
+       lr.reading_id AS last_reading_id,
+       lr.report_id AS last_report_id,
+       lr.data_type AS last_data_type,
+       lr.value AS last_value,
+       lr.unit AS last_unit,
+       lr.received_at AS last_received_at
+     FROM iot_sensors s
+     JOIN location_data l ON l.location_id = s.location_id
+     LEFT JOIN incoming_sensor_data lr ON lr.reading_id = (
+       SELECT d.reading_id
+       FROM incoming_sensor_data d
+       WHERE d.sensor_id = s.sensor_id
+       ORDER BY d.received_at DESC, d.reading_id DESC
+       LIMIT 1
+     )
+     WHERE s.sensor_type IN (${placeholders})
+     ORDER BY s.sensor_id ASC`,
+    ...sensorTypes
+  );
 
   return rows.map((row) => {
-    const coordCheck = validateCoordinates(row.latitude, row.longitude, {
+    const latitude = Number(row.latitude);
+    const longitude = Number(row.longitude);
+    const lastValue = row.last_value !== null ? Number(row.last_value) : null;
+    const coordCheck = validateCoordinates(latitude, longitude, {
       requireBangladeshBounds: true,
     });
     return {
@@ -501,48 +503,36 @@ function querySensorsByTypes(
       telemetry_origin: getTelemetryOrigin(row.source_type),
       area_name: row.area_name,
       address: row.address,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude,
+      longitude,
       coordinate_valid: coordCheck.valid,
       last_reading:
         row.last_reading_id &&
         row.last_data_type &&
-        row.last_value !== null &&
+        lastValue !== null &&
         row.last_unit &&
         row.last_received_at
           ? {
               reading_id: row.last_reading_id,
               report_id: row.last_report_id,
               data_type: row.last_data_type,
-              value: row.last_value,
+              value: lastValue,
               unit: row.last_unit,
               received_at: row.last_received_at,
-              threshold_level: classifyHazardSensorLevel(row.sensor_type, row.last_value),
+              threshold_level: classifyHazardSensorLevel(row.sensor_type, lastValue),
             }
           : null,
     };
   });
 }
 
-function queryReadingsBySensorTypes(
-  db: DatabaseSync,
+async function queryReadingsBySensorTypes(
+  db: AppDatabase,
   sensorTypes: SensorTypeValue[],
   limit = 30
-): MonitoringReadingDto[] {
+): Promise<MonitoringReadingDto[]> {
   const placeholders = sensorTypes.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT
-         d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
-         s.sensor_type, s.source_type, l.area_name
-       FROM incoming_sensor_data d
-       JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-       JOIN location_data l ON l.location_id = s.location_id
-       WHERE s.sensor_type IN (${placeholders})
-       ORDER BY d.received_at DESC, d.rowid DESC
-       LIMIT ?`
-    )
-    .all(...sensorTypes, limit) as unknown as Array<{
+  const rows = await db.all<{
     reading_id: string;
     sensor_id: string;
     report_id: string | null;
@@ -553,30 +543,45 @@ function queryReadingsBySensorTypes(
     sensor_type: SensorTypeValue;
     source_type: SensorSourceTypeValue;
     area_name: string;
-  }>;
+  }>(
+    `SELECT
+       d.reading_id, d.sensor_id, d.report_id, d.data_type, d.value, d.unit, d.received_at,
+       s.sensor_type, s.source_type, l.area_name
+     FROM incoming_sensor_data d
+     JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+     JOIN location_data l ON l.location_id = s.location_id
+     WHERE s.sensor_type IN (${placeholders})
+     ORDER BY d.received_at DESC, d.reading_id DESC
+     LIMIT ?`,
+    ...sensorTypes,
+    limit
+  );
 
-  return rows.map((row) => ({
-    reading_id: row.reading_id,
-    sensor_id: row.sensor_id,
-    report_id: row.report_id,
-    sensor_type: row.sensor_type,
-    source_type: row.source_type,
-    is_simulated: row.source_type === 'simulated_iot',
-    telemetry_origin: getTelemetryOrigin(row.source_type),
-    area_name: row.area_name,
-    data_type: row.data_type,
-    value: row.value,
-    unit: row.unit,
-    received_at: row.received_at,
-    threshold_level: classifyHazardSensorLevel(row.sensor_type, row.value),
-  }));
+  return rows.map((row) => {
+    const val = Number(row.value);
+    return {
+      reading_id: row.reading_id,
+      sensor_id: row.sensor_id,
+      report_id: row.report_id,
+      sensor_type: row.sensor_type,
+      source_type: row.source_type,
+      is_simulated: row.source_type === 'simulated_iot',
+      telemetry_origin: getTelemetryOrigin(row.source_type),
+      area_name: row.area_name,
+      data_type: row.data_type,
+      value: val,
+      unit: row.unit,
+      received_at: row.received_at,
+      threshold_level: classifyHazardSensorLevel(row.sensor_type, val),
+    };
+  });
 }
 
-export function getWaterloggingMonitorData(
-  db: DatabaseSync,
+export async function getWaterloggingMonitorData(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: { severity?: string; status?: string; q?: string }
-): WaterloggingMonitorResponseDto {
+): Promise<WaterloggingMonitorResponseDto> {
   if (!MONITORING_READ_ROLES.includes(actor.role)) {
     throw new MonitoringServiceError(
       403,
@@ -585,15 +590,16 @@ export function getWaterloggingMonitorData(
     );
   }
 
-  const reports = queryFilteredReports(db, {
-    category_id: 'cat_waterlogging',
-    severity: filters?.severity,
-    status: filters?.status,
-    q: filters?.q,
-  });
-
-  const sensors = querySensorsByTypes(db, ['water_depth']);
-  const readings = queryReadingsBySensorTypes(db, ['water_depth'], 30);
+  const [reports, sensors, readings] = await Promise.all([
+    queryFilteredReports(db, {
+      category_id: 'cat_waterlogging',
+      severity: filters?.severity,
+      status: filters?.status,
+      q: filters?.q,
+    }),
+    querySensorsByTypes(db, ['water_depth']),
+    queryReadingsBySensorTypes(db, ['water_depth'], 30),
+  ]);
 
   let criticalSensors = 0;
   let elevatedSensors = 0;
@@ -626,11 +632,11 @@ export function getWaterloggingMonitorData(
   };
 }
 
-export function getHazardMonitorData(
-  db: DatabaseSync,
+export async function getHazardMonitorData(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: { category_id?: string; severity?: string; q?: string }
-): HazardMonitorResponseDto {
+): Promise<HazardMonitorResponseDto> {
   if (!MONITORING_READ_ROLES.includes(actor.role)) {
     throw new MonitoringServiceError(
       403,
@@ -640,11 +646,18 @@ export function getHazardMonitorData(
   }
 
   const requestedCategory = filters?.category_id?.trim() ?? 'all';
-  const allReports = queryFilteredReports(db, {
-    category_id: requestedCategory === 'all' ? undefined : requestedCategory,
-    severity: filters?.severity,
-    q: filters?.q,
-  });
+  const hazardSensorTypes: SensorTypeValue[] = ['road_vibration', 'traffic_density', 'visibility'];
+
+  const [allReports, sensors, readings, categories] = await Promise.all([
+    queryFilteredReports(db, {
+      category_id: requestedCategory === 'all' ? undefined : requestedCategory,
+      severity: filters?.severity,
+      q: filters?.q,
+    }),
+    querySensorsByTypes(db, hazardSensorTypes),
+    queryReadingsBySensorTypes(db, hazardSensorTypes, 30),
+    listCategories(db),
+  ]);
 
   // When category filter is "all", focus on hazard-relevant reports:
   // direct hazard/pothole/streetlight categories OR any high/critical AI-classified report.
@@ -670,12 +683,8 @@ export function getHazardMonitorData(
       };
     });
 
-  const hazardSensorTypes: SensorTypeValue[] = ['road_vibration', 'traffic_density', 'visibility'];
-  const sensors = querySensorsByTypes(db, hazardSensorTypes);
-  const readings = queryReadingsBySensorTypes(db, hazardSensorTypes, 30);
-
   return {
-    categories: listCategories(db),
+    categories,
     reports: hazardReports,
     sensors,
     readings,

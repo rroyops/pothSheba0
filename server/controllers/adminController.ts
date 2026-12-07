@@ -21,14 +21,14 @@ function handleAdminError(res: Response, err: unknown): void {
   res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
 }
 
-export function listUsersHandler(req: Request, res: Response): void {
+export async function listUsersHandler(req: Request, res: Response): Promise<void> {
   try {
     const db = getDatabase();
     const pageRaw = typeof req.query.page === 'string' ? Number(req.query.page) : undefined;
     const pageSizeRaw =
       typeof req.query.page_size === 'string' ? Number(req.query.page_size) : undefined;
 
-    const result = listAdminUsersDirectory(db, {
+    const result = await listAdminUsersDirectory(db, {
       q: typeof req.query.q === 'string' ? req.query.q : undefined,
       role: typeof req.query.role === 'string' ? req.query.role : undefined,
       account_status:
@@ -43,7 +43,7 @@ export function listUsersHandler(req: Request, res: Response): void {
   }
 }
 
-export function createUserByAdminHandler(req: Request, res: Response): void {
+export async function createUserByAdminHandler(req: Request, res: Response): Promise<void> {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const validation = validateSignUpPayload({
     full_name: body.full_name,
@@ -63,7 +63,7 @@ export function createUserByAdminHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const user = createUserByAdmin(
+    const user = await createUserByAdmin(
       db,
       {
         full_name: String(body.full_name),
@@ -81,7 +81,7 @@ export function createUserByAdminHandler(req: Request, res: Response): void {
   }
 }
 
-export function updateUserByAdminHandler(req: Request, res: Response): void {
+export async function updateUserByAdminHandler(req: Request, res: Response): Promise<void> {
   const userId = typeof req.params.userId === 'string' ? req.params.userId.trim() : '';
   if (!userId) {
     res.status(400).json({ error: 'Target userId is required.', code: 'INVALID_USER_ID' });
@@ -100,7 +100,7 @@ export function updateUserByAdminHandler(req: Request, res: Response): void {
   try {
     const db = getDatabase();
     const actingAdminId = req.authUser?.user_id ?? '';
-    const user = updateUserByAdmin(
+    const user = await updateUserByAdmin(
       db,
       userId,
       actingAdminId,
@@ -116,7 +116,7 @@ export function updateUserByAdminHandler(req: Request, res: Response): void {
   }
 }
 
-export function listAdminAuditHistoryHandler(req: Request, res: Response): void {
+export async function listAdminAuditHistoryHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -125,7 +125,7 @@ export function listAdminAuditHistoryHandler(req: Request, res: Response): void 
   try {
     const db = getDatabase();
     const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
-    const audit = listAdminAuditHistory(db, req.authUser, {
+    const audit = await listAdminAuditHistory(db, req.authUser, {
       report_id: typeof req.query.report_id === 'string' ? req.query.report_id : undefined,
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       role: typeof req.query.role === 'string' ? req.query.role : undefined,

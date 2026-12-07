@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { AppDatabase } from '../db/types.ts';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import {
   ALL_RESOLUTION_DECISIONS,
@@ -215,6 +215,7 @@ function mapRawAuthorityRow(row: RawAuthorityRow): AuthorityReviewSummaryDto {
     row.assignment_status === 'completed' &&
     row.current_status !== 'resolved' &&
     row.current_status !== 'rejected';
+  const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
 
   return {
     report_id: row.report_id,
@@ -226,8 +227,8 @@ function mapRawAuthorityRow(row: RawAuthorityRow): AuthorityReviewSummaryDto {
     submitted_at: row.submitted_at,
     location: {
       location_id: row.location_id,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
       address: row.address,
       area_name: row.area_name,
     },
@@ -236,14 +237,14 @@ function mapRawAuthorityRow(row: RawAuthorityRow): AuthorityReviewSummaryDto {
       full_name: row.reporter_name,
       role: row.reporter_role,
     },
-    evidence_count: row.evidence_count,
+    evidence_count: Number(row.evidence_count ?? 0),
     latest_analysis:
-      row.analysis_id && row.severity_level && row.priority_score !== null && row.analyzed_at
+      row.analysis_id && row.severity_level && priorityScore !== null && row.analyzed_at
         ? {
             analysis_id: row.analysis_id,
             severity_level: row.severity_level,
-            priority_score: row.priority_score,
-            priority_level: getPriorityLevelFromScore(row.priority_score),
+            priority_score: priorityScore,
+            priority_level: getPriorityLevelFromScore(priorityScore),
             analysis_source: parsedAi?.analysis_source ?? 'rule_based_fallback',
             analyzed_at: row.analyzed_at,
           }
@@ -268,15 +269,15 @@ function mapRawAuthorityRow(row: RawAuthorityRow): AuthorityReviewSummaryDto {
   };
 }
 
-export function listAuthorityReviewReports(
-  db: DatabaseSync,
+export async function listAuthorityReviewReports(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: {
     status?: string;
     category_id?: string;
     q?: string;
   }
-): AuthorityReviewSummaryDto[] {
+): Promise<AuthorityReviewSummaryDto[]> {
   if (!AUTHORITY_REVIEW_INSPECT_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -311,80 +312,77 @@ export function listAuthorityReviewReports(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const rows = db
-    .prepare(
-      `SELECT
-         r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
-         l.location_id, l.latitude, l.longitude, l.address, l.area_name,
-         c.category_name,
-         u.full_name AS reporter_name, u.role AS reporter_role,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
-         a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at,
-         ma.assignment_id, ma.assigned_to, assignee.full_name AS assigned_to_name,
-         ma.assignment_status, ma.assigned_at, ma.due_date
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN user_accounts u ON u.user_id = r.user_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       LEFT JOIN maintenance_assignments ma ON ma.assignment_id = (
-         SELECT ma2.assignment_id FROM maintenance_assignments ma2
-         WHERE ma2.report_id = r.report_id
-         ORDER BY ma2.assigned_at DESC, ma2.rowid DESC
-         LIMIT 1
-       )
-       LEFT JOIN user_accounts assignee ON assignee.user_id = ma.assigned_to
-       ${whereClause}
-       ORDER BY
-         CASE WHEN ma.assignment_status = 'completed' AND r.current_status != 'resolved' THEN 0 ELSE 1 END ASC,
-         COALESCE(a.priority_score, 0) DESC,
-         r.submitted_at DESC`
-    )
-    .all(...params) as unknown as RawAuthorityRow[];
+  const rows = await db.all<RawAuthorityRow>(
+    `SELECT
+       r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
+       l.location_id, l.latitude, l.longitude, l.address, l.area_name,
+       c.category_name,
+       u.full_name AS reporter_name, u.role AS reporter_role,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
+       a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at,
+       ma.assignment_id, ma.assigned_to, assignee.full_name AS assigned_to_name,
+       ma.assignment_status, ma.assigned_at, ma.due_date
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN user_accounts u ON u.user_id = r.user_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     LEFT JOIN maintenance_assignments ma ON ma.assignment_id = (
+       SELECT ma2.assignment_id FROM maintenance_assignments ma2
+       WHERE ma2.report_id = r.report_id
+       ORDER BY ma2.assigned_at DESC, ma2.assignment_id DESC
+       LIMIT 1
+     )
+     LEFT JOIN user_accounts assignee ON assignee.user_id = ma.assigned_to
+     ${whereClause}
+     ORDER BY
+       CASE WHEN ma.assignment_status = 'completed' AND r.current_status != 'resolved' THEN 0 ELSE 1 END ASC,
+       COALESCE(a.priority_score, 0) DESC,
+       r.submitted_at DESC`,
+    ...params
+  );
 
   return rows.map(mapRawAuthorityRow);
 }
 
-function queryUpdatesForAssignment(db: DatabaseSync, assignmentId: string): MaintenanceUpdateDto[] {
-  return db
-    .prepare(
-      `SELECT
-         mu.update_id, mu.assignment_id, mu.updated_by,
-         u.full_name AS updated_by_name, u.role AS updated_by_role,
-         mu.update_type, mu.remarks, mu.updated_at
-       FROM maintenance_updates mu
-       JOIN user_accounts u ON u.user_id = mu.updated_by
-       WHERE mu.assignment_id = ?
-       ORDER BY mu.updated_at ASC, mu.rowid ASC`
-    )
-    .all(assignmentId) as unknown as MaintenanceUpdateDto[];
+async function queryUpdatesForAssignment(db: AppDatabase, assignmentId: string): Promise<MaintenanceUpdateDto[]> {
+  return db.all<MaintenanceUpdateDto>(
+    `SELECT
+       mu.update_id, mu.assignment_id, mu.updated_by,
+       u.full_name AS updated_by_name, u.role AS updated_by_role,
+       mu.update_type, mu.remarks, mu.updated_at
+     FROM maintenance_updates mu
+     JOIN user_accounts u ON u.user_id = mu.updated_by
+     WHERE mu.assignment_id = ?
+     ORDER BY mu.updated_at ASC, mu.update_id ASC`,
+    assignmentId
+  );
 }
 
-function queryHistoryForReport(db: DatabaseSync, reportId: string): ReportHistoryDto[] {
-  return db
-    .prepare(
-      `SELECT
-         h.history_id, h.report_id, h.changed_by,
-         u.full_name AS changed_by_name, u.role AS changed_by_role,
-         h.previous_status, h.new_status, h.remarks, h.changed_at
-       FROM report_history h
-       JOIN user_accounts u ON u.user_id = h.changed_by
-       WHERE h.report_id = ?
-       ORDER BY h.changed_at ASC, h.rowid ASC`
-    )
-    .all(reportId) as unknown as ReportHistoryDto[];
+async function queryHistoryForReport(db: AppDatabase, reportId: string): Promise<ReportHistoryDto[]> {
+  return db.all<ReportHistoryDto>(
+    `SELECT
+       h.history_id, h.report_id, h.changed_by,
+       u.full_name AS changed_by_name, u.role AS changed_by_role,
+       h.previous_status, h.new_status, h.remarks, h.changed_at
+     FROM report_history h
+     JOIN user_accounts u ON u.user_id = h.changed_by
+     WHERE h.report_id = ?
+     ORDER BY h.changed_at ASC, h.history_id ASC`,
+    reportId
+  );
 }
 
-export function getAuthorityReviewDetail(
-  db: DatabaseSync,
+export async function getAuthorityReviewDetail(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string
-): AuthorityReviewDetailDto {
+): Promise<AuthorityReviewDetailDto> {
   if (!AUTHORITY_REVIEW_INSPECT_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -394,37 +392,36 @@ export function getAuthorityReviewDetail(
   }
 
   const reportId = reportIdRaw.trim();
-  const row = db
-    .prepare(
-      `SELECT
-         r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
-         l.location_id, l.latitude, l.longitude, l.address, l.area_name,
-         c.category_name,
-         u.full_name AS reporter_name, u.role AS reporter_role,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
-         a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at,
-         ma.assignment_id, ma.assigned_to, assignee.full_name AS assigned_to_name,
-         ma.assignment_status, ma.assigned_at, ma.due_date
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN user_accounts u ON u.user_id = r.user_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       LEFT JOIN maintenance_assignments ma ON ma.assignment_id = (
-         SELECT ma2.assignment_id FROM maintenance_assignments ma2
-         WHERE ma2.report_id = r.report_id
-         ORDER BY ma2.assigned_at DESC, ma2.rowid DESC
-         LIMIT 1
-       )
-       LEFT JOIN user_accounts assignee ON assignee.user_id = ma.assigned_to
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as RawAuthorityRow | undefined;
+  const row = await db.get<RawAuthorityRow>(
+    `SELECT
+       r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
+       l.location_id, l.latitude, l.longitude, l.address, l.area_name,
+       c.category_name,
+       u.full_name AS reporter_name, u.role AS reporter_role,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
+       a.analysis_id, a.severity_level, a.priority_score, a.detected_problem, a.analyzed_at,
+       ma.assignment_id, ma.assigned_to, assignee.full_name AS assigned_to_name,
+       ma.assignment_status, ma.assigned_at, ma.due_date
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN user_accounts u ON u.user_id = r.user_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     LEFT JOIN maintenance_assignments ma ON ma.assignment_id = (
+       SELECT ma2.assignment_id FROM maintenance_assignments ma2
+       WHERE ma2.report_id = r.report_id
+       ORDER BY ma2.assigned_at DESC, ma2.assignment_id DESC
+       LIMIT 1
+     )
+     LEFT JOIN user_accounts assignee ON assignee.user_id = ma.assigned_to
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!row) {
     throw new MaintenanceServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
@@ -432,19 +429,16 @@ export function getAuthorityReviewDetail(
 
   const summary = mapRawAuthorityRow(row);
 
-  const evidence = db
-    .prepare(
+  const [evidence, analyses, assignmentRows, history] = await Promise.all([
+    db.all<SupportingEvidenceDto>(
       `SELECT evidence_id, report_id, uploaded_by, file_type, uploaded_at
        FROM supporting_evidence
        WHERE report_id = ?
-       ORDER BY uploaded_at ASC, rowid ASC`
-    )
-    .all(row.report_id) as unknown as SupportingEvidenceDto[];
-
-  const analyses = listAIAnalyses(db, actor, row.report_id);
-
-  const assignmentRows = db
-    .prepare(
+       ORDER BY uploaded_at ASC, evidence_id ASC`,
+      row.report_id
+    ),
+    listAIAnalyses(db, actor, row.report_id),
+    db.all<Omit<MaintenanceAssignmentDto, 'updates'>>(
       `SELECT
          ma.assignment_id, ma.report_id, ma.assigned_to,
          to_u.full_name AS assigned_to_name,
@@ -454,16 +448,18 @@ export function getAuthorityReviewDetail(
        JOIN user_accounts to_u ON to_u.user_id = ma.assigned_to
        JOIN user_accounts by_u ON by_u.user_id = ma.assigned_by
        WHERE ma.report_id = ?
-       ORDER BY ma.assigned_at DESC, ma.rowid DESC`
-    )
-    .all(row.report_id) as unknown as Array<Omit<MaintenanceAssignmentDto, 'updates'>>;
+       ORDER BY ma.assigned_at DESC, ma.assignment_id DESC`,
+      row.report_id
+    ),
+    queryHistoryForReport(db, row.report_id),
+  ]);
 
-  const assignments: MaintenanceAssignmentDto[] = assignmentRows.map((a) => ({
-    ...a,
-    updates: queryUpdatesForAssignment(db, a.assignment_id),
-  }));
-
-  const history = queryHistoryForReport(db, row.report_id);
+  const assignments: MaintenanceAssignmentDto[] = await Promise.all(
+    assignmentRows.map(async (a) => ({
+      ...a,
+      updates: await queryUpdatesForAssignment(db, a.assignment_id),
+    }))
+  );
 
   return {
     ...summary,
@@ -475,8 +471,8 @@ export function getAuthorityReviewDetail(
 }
 
 // FR10: Authorized Municipal Authority / Administrator update of report details with audit history
-export function updateReportDetailsByAuthority(
-  db: DatabaseSync,
+export async function updateReportDetailsByAuthority(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string,
   input: {
@@ -487,7 +483,7 @@ export function updateReportDetailsByAuthority(
     area_name?: unknown;
     remarks?: unknown;
   }
-): AuthorityReviewDetailDto {
+): Promise<AuthorityReviewDetailDto> {
   if (!AUTHORITY_MUTATE_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -507,27 +503,24 @@ export function updateReportDetailsByAuthority(
   }
 
   const reportId = reportIdRaw.trim();
-  const existing = db
-    .prepare(
-      `SELECT
-         r.report_id, r.location_id, r.title, r.description, r.category_id, r.current_status,
-         l.address, l.area_name
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        location_id: string;
-        title: string;
-        description: string;
-        category_id: string;
-        current_status: ReportStatusValue;
-        address: string;
-        area_name: string;
-      }
-    | undefined;
+  const existing = await db.get<{
+    report_id: string;
+    location_id: string;
+    title: string;
+    description: string;
+    category_id: string;
+    current_status: ReportStatusValue;
+    address: string;
+    area_name: string;
+  }>(
+    `SELECT
+       r.report_id, r.location_id, r.title, r.description, r.category_id, r.current_status,
+       l.address, l.area_name
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!existing) {
     throw new MaintenanceServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
@@ -544,9 +537,10 @@ export function updateReportDetailsByAuthority(
   const remarks = String(input.remarks).trim();
 
   if (nextCategoryId !== existing.category_id) {
-    const cat = db
-      .prepare(`SELECT category_id FROM categories WHERE category_id = ?`)
-      .get(nextCategoryId) as { category_id: string } | undefined;
+    const cat = await db.get<{ category_id: string }>(
+      `SELECT category_id FROM categories WHERE category_id = ?`,
+      nextCategoryId
+    );
     if (!cat) {
       throw new MaintenanceServiceError(400, 'UNKNOWN_CATEGORY_ID', 'Selected category does not exist.');
     }
@@ -571,25 +565,30 @@ export function updateReportDetailsByAuthority(
   const historyId = `hist_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const auditRemarks = `[FR10 Update: ${changedFields.join(', ')}] ${remarks}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.run(
       `UPDATE problem_reports
        SET title = ?, description = ?, category_id = ?
-       WHERE report_id = ?`
-    ).run(nextTitle, nextDescription, nextCategoryId, existing.report_id);
+       WHERE report_id = ?`,
+      nextTitle,
+      nextDescription,
+      nextCategoryId,
+      existing.report_id
+    );
 
-    db.prepare(
+    await tx.run(
       `UPDATE location_data
        SET address = ?, area_name = ?
-       WHERE location_id = ?`
-    ).run(nextAddress, nextAreaName, existing.location_id);
+       WHERE location_id = ?`,
+      nextAddress,
+      nextAreaName,
+      existing.location_id
+    );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO report_history (
          history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       historyId,
       existing.report_id,
       actor.user_id,
@@ -599,7 +598,7 @@ export function updateReportDetailsByAuthority(
       changedAt
     );
 
-    dispatchWorkflowAlerts(db, {
+    await dispatchWorkflowAlerts(tx, {
       reportId: existing.report_id,
       areaName: nextAreaName,
       summary: `Authority updated report ${existing.report_id} (${changedFields.join(', ')}): ${remarks}`,
@@ -608,20 +607,15 @@ export function updateReportDetailsByAuthority(
       dedupeKey: `fr10:${existing.report_id}:${historyId}`,
       targetRoles: ['municipal_authority', 'traffic_safety'],
     });
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return getAuthorityReviewDetail(db, actor, existing.report_id);
 }
 
-export function listAssignableMaintenanceTeams(
-  db: DatabaseSync,
+export async function listAssignableMaintenanceTeams(
+  db: AppDatabase,
   actor: PublicUserAccount
-): MaintenanceTeamMemberDto[] {
+): Promise<MaintenanceTeamMemberDto[]> {
   if (!AUTHORITY_MUTATE_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -630,31 +624,33 @@ export function listAssignableMaintenanceTeams(
     );
   }
 
-  const rows = db
-    .prepare(
-      `SELECT
-         u.user_id,
-         u.full_name,
-         u.role,
-         u.account_status,
-         (SELECT COUNT(*) FROM maintenance_assignments ma
-          WHERE ma.assigned_to = u.user_id
-            AND ma.assignment_status IN ('pending', 'accepted', 'in_progress')) AS active_assignment_count,
-         (SELECT COUNT(*) FROM maintenance_assignments ma
-          WHERE ma.assigned_to = u.user_id
-            AND ma.assignment_status = 'completed') AS completed_assignment_count
-       FROM user_accounts u
-       WHERE u.role = 'maintenance_team' AND u.account_status = 'active'
-       ORDER BY active_assignment_count ASC, u.full_name ASC`
-    )
-    .all() as unknown as MaintenanceTeamMemberDto[];
+  const rows = await db.all<MaintenanceTeamMemberDto>(
+    `SELECT
+       u.user_id,
+       u.full_name,
+       u.role,
+       u.account_status,
+       (SELECT COUNT(*) FROM maintenance_assignments ma
+        WHERE ma.assigned_to = u.user_id
+          AND ma.assignment_status IN ('pending', 'accepted', 'in_progress')) AS active_assignment_count,
+       (SELECT COUNT(*) FROM maintenance_assignments ma
+        WHERE ma.assigned_to = u.user_id
+          AND ma.assignment_status = 'completed') AS completed_assignment_count
+     FROM user_accounts u
+     WHERE u.role = 'maintenance_team' AND u.account_status = 'active'
+     ORDER BY active_assignment_count ASC, u.full_name ASC`
+  );
 
-  return rows;
+  return rows.map((row) => ({
+    ...row,
+    active_assignment_count: Number(row.active_assignment_count ?? 0),
+    completed_assignment_count: Number(row.completed_assignment_count ?? 0),
+  }));
 }
 
 // FR24: Municipal Authority / Administrator assigns a report to a registered Maintenance Team user
-export function createMaintenanceAssignment(
-  db: DatabaseSync,
+export async function createMaintenanceAssignment(
+  db: AppDatabase,
   actor: PublicUserAccount,
   input: {
     report_id?: unknown;
@@ -662,7 +658,7 @@ export function createMaintenanceAssignment(
     due_date?: unknown;
     remarks?: unknown;
   }
-): MaintenanceAssignmentDto {
+): Promise<MaintenanceAssignmentDto> {
   if (!AUTHORITY_MUTATE_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -686,21 +682,18 @@ export function createMaintenanceAssignment(
   const dueDate = String(input.due_date).trim();
   const extraRemarks = typeof input.remarks === 'string' ? input.remarks.trim() : '';
 
-  const report = db
-    .prepare(
-      `SELECT r.report_id, r.title, r.current_status, l.area_name
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        title: string;
-        current_status: ReportStatusValue;
-        area_name: string;
-      }
-    | undefined;
+  const report = await db.get<{
+    report_id: string;
+    title: string;
+    current_status: ReportStatusValue;
+    area_name: string;
+  }>(
+    `SELECT r.report_id, r.title, r.current_status, l.area_name
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!report) {
     throw new MaintenanceServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
@@ -714,20 +707,17 @@ export function createMaintenanceAssignment(
     );
   }
 
-  const assignee = db
-    .prepare(
-      `SELECT user_id, full_name, role, account_status
-       FROM user_accounts
-       WHERE user_id = ?`
-    )
-    .get(assignedTo) as
-    | {
-        user_id: string;
-        full_name: string;
-        role: SrsRoleValue;
-        account_status: string;
-      }
-    | undefined;
+  const assignee = await db.get<{
+    user_id: string;
+    full_name: string;
+    role: SrsRoleValue;
+    account_status: string;
+  }>(
+    `SELECT user_id, full_name, role, account_status
+     FROM user_accounts
+     WHERE user_id = ?`,
+    assignedTo
+  );
 
   if (!assignee) {
     throw new MaintenanceServiceError(404, 'ASSIGNEE_NOT_FOUND', 'Target Maintenance Team account not found.');
@@ -741,14 +731,13 @@ export function createMaintenanceAssignment(
     );
   }
 
-  const activeExisting = db
-    .prepare(
-      `SELECT assignment_id, assignment_status
-       FROM maintenance_assignments
-       WHERE report_id = ? AND assignment_status IN ('pending', 'accepted', 'in_progress')
-       LIMIT 1`
-    )
-    .get(report.report_id) as { assignment_id: string; assignment_status: AssignmentStatusValue } | undefined;
+  const activeExisting = await db.get<{ assignment_id: string; assignment_status: AssignmentStatusValue }>(
+    `SELECT assignment_id, assignment_status
+     FROM maintenance_assignments
+     WHERE report_id = ? AND assignment_status IN ('pending', 'accepted', 'in_progress')
+     LIMIT 1`,
+    report.report_id
+  );
 
   if (activeExisting) {
     throw new MaintenanceServiceError(
@@ -758,13 +747,12 @@ export function createMaintenanceAssignment(
     );
   }
 
-  const unverifiedCompleted = db
-    .prepare(
-      `SELECT assignment_id FROM maintenance_assignments
-       WHERE report_id = ? AND assignment_status = 'completed'
-       LIMIT 1`
-    )
-    .get(report.report_id) as { assignment_id: string } | undefined;
+  const unverifiedCompleted = await db.get<{ assignment_id: string }>(
+    `SELECT assignment_id FROM maintenance_assignments
+     WHERE report_id = ? AND assignment_status = 'completed'
+     LIMIT 1`,
+    report.report_id
+  );
 
   if (unverifiedCompleted) {
     throw new MaintenanceServiceError(
@@ -781,25 +769,37 @@ export function createMaintenanceAssignment(
     ? `Assigned to ${assignee.full_name} (due ${dueDate}): ${extraRemarks}`
     : `Assigned to ${assignee.full_name} (due ${dueDate})`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.run(
       `INSERT INTO maintenance_assignments (
          assignment_id, report_id, assigned_to, assigned_by, assignment_status, assigned_at, due_date
-       ) VALUES (?, ?, ?, ?, 'pending', ?, ?)`
-    ).run(assignmentId, report.report_id, assignee.user_id, actor.user_id, assignedAt, dueDate);
+       ) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+      assignmentId,
+      report.report_id,
+      assignee.user_id,
+      actor.user_id,
+      assignedAt,
+      dueDate
+    );
 
-    db.prepare(`UPDATE problem_reports SET current_status = 'assigned' WHERE report_id = ?`).run(
+    await tx.run(
+      `UPDATE problem_reports SET current_status = 'assigned' WHERE report_id = ?`,
       report.report_id
     );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO report_history (
          history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-       ) VALUES (?, ?, ?, ?, 'assigned', ?, ?)`
-    ).run(historyId, report.report_id, actor.user_id, report.current_status, historyRemarks, assignedAt);
+       ) VALUES (?, ?, ?, ?, 'assigned', ?, ?)`,
+      historyId,
+      report.report_id,
+      actor.user_id,
+      report.current_status,
+      historyRemarks,
+      assignedAt
+    );
 
-    dispatchWorkflowAlerts(db, {
+    await dispatchWorkflowAlerts(tx, {
       reportId: report.report_id,
       areaName: report.area_name,
       summary: `Maintenance task ${assignmentId} assigned for ${report.report_id} (${report.area_name}), due ${dueDate}: ${report.title}`,
@@ -808,12 +808,7 @@ export function createMaintenanceAssignment(
       dedupeKey: `assignment:${assignmentId}`,
       targetUserIds: [assignee.user_id],
     });
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return {
     assignment_id: assignmentId,
@@ -830,11 +825,11 @@ export function createMaintenanceAssignment(
 }
 
 // FR25: Maintenance Queue listing (scoped strictly to assigned_to for maintenance_team!)
-export function listMaintenanceAssignments(
-  db: DatabaseSync,
+export async function listMaintenanceAssignments(
+  db: AppDatabase,
   actor: PublicUserAccount,
   filters?: { assignment_status?: string }
-): MaintenanceQueueItemDto[] {
+): Promise<MaintenanceQueueItemDto[]> {
   if (!MAINTENANCE_QUEUE_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -863,41 +858,7 @@ export function listMaintenanceAssignments(
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const rows = db
-    .prepare(
-      `SELECT
-         ma.assignment_id, ma.report_id, ma.assigned_to, to_u.full_name AS assigned_to_name,
-         ma.assigned_by, by_u.full_name AS assigned_by_name,
-         ma.assignment_status, ma.assigned_at, ma.due_date,
-         r.title, r.description, r.category_id, c.category_name, r.current_status, r.submitted_at,
-         l.location_id, l.latitude, l.longitude, l.address, l.area_name,
-         rep_u.full_name AS reporter_name, rep_u.role AS reporter_role,
-         a.analysis_id, a.severity_level, a.priority_score, a.analyzed_at
-       FROM maintenance_assignments ma
-       JOIN user_accounts to_u ON to_u.user_id = ma.assigned_to
-       JOIN user_accounts by_u ON by_u.user_id = ma.assigned_by
-       JOIN problem_reports r ON r.report_id = ma.report_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       JOIN user_accounts rep_u ON rep_u.user_id = r.user_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       ${whereClause}
-       ORDER BY
-         CASE ma.assignment_status
-           WHEN 'pending' THEN 0
-           WHEN 'accepted' THEN 1
-           WHEN 'in_progress' THEN 2
-           ELSE 3
-         END ASC,
-         ma.due_date ASC,
-         ma.assigned_at DESC`
-    )
-    .all(...params) as unknown as Array<{
+  const rows = await db.all<{
     assignment_id: string;
     report_id: string;
     assigned_to: string;
@@ -924,74 +885,115 @@ export function listMaintenanceAssignments(
     severity_level: SeverityLevelValue | null;
     priority_score: number | null;
     analyzed_at: string | null;
-  }>;
-
-  const evidenceStmt = db.prepare(
-    `SELECT evidence_id, report_id, uploaded_by, file_type, uploaded_at
-     FROM supporting_evidence
-     WHERE report_id = ?
-     ORDER BY uploaded_at ASC, rowid ASC`
+  }>(
+    `SELECT
+       ma.assignment_id, ma.report_id, ma.assigned_to, to_u.full_name AS assigned_to_name,
+       ma.assigned_by, by_u.full_name AS assigned_by_name,
+       ma.assignment_status, ma.assigned_at, ma.due_date,
+       r.title, r.description, r.category_id, c.category_name, r.current_status, r.submitted_at,
+       l.location_id, l.latitude, l.longitude, l.address, l.area_name,
+       rep_u.full_name AS reporter_name, rep_u.role AS reporter_role,
+       a.analysis_id, a.severity_level, a.priority_score, a.analyzed_at
+     FROM maintenance_assignments ma
+     JOIN user_accounts to_u ON to_u.user_id = ma.assigned_to
+     JOIN user_accounts by_u ON by_u.user_id = ma.assigned_by
+     JOIN problem_reports r ON r.report_id = ma.report_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     JOIN user_accounts rep_u ON rep_u.user_id = r.user_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     ${whereClause}
+     ORDER BY
+       CASE ma.assignment_status
+         WHEN 'pending' THEN 0
+         WHEN 'accepted' THEN 1
+         WHEN 'in_progress' THEN 2
+         ELSE 3
+       END ASC,
+       ma.due_date ASC,
+       ma.assigned_at DESC`,
+    ...params
   );
 
-  return rows.map((row) => {
-    const evidence = evidenceStmt.all(row.report_id) as unknown as SupportingEvidenceDto[];
-    return {
-      assignment_id: row.assignment_id,
-      report_id: row.report_id,
-      assigned_to: row.assigned_to,
-      assigned_to_name: row.assigned_to_name,
-      assigned_by: row.assigned_by,
-      assigned_by_name: row.assigned_by_name,
-      assignment_status: row.assignment_status,
-      assigned_at: row.assigned_at,
-      due_date: row.due_date,
-      report: {
+  return Promise.all(
+    rows.map(async (row) => {
+      const [evidence, updates, history] = await Promise.all([
+        db.all<SupportingEvidenceDto>(
+          `SELECT evidence_id, report_id, uploaded_by, file_type, uploaded_at
+           FROM supporting_evidence
+           WHERE report_id = ?
+           ORDER BY uploaded_at ASC, evidence_id ASC`,
+          row.report_id
+        ),
+        queryUpdatesForAssignment(db, row.assignment_id),
+        queryHistoryForReport(db, row.report_id),
+      ]);
+
+      const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
+
+      return {
+        assignment_id: row.assignment_id,
         report_id: row.report_id,
-        title: row.title,
-        description: row.description,
-        category_id: row.category_id,
-        category_name: getCategoryBilingual(row.category_id, row.category_name),
-        current_status: row.current_status,
-        submitted_at: row.submitted_at,
-        location: {
-          location_id: row.location_id,
-          latitude: row.latitude,
-          longitude: row.longitude,
-          address: row.address,
-          area_name: row.area_name,
+        assigned_to: row.assigned_to,
+        assigned_to_name: row.assigned_to_name,
+        assigned_by: row.assigned_by,
+        assigned_by_name: row.assigned_by_name,
+        assignment_status: row.assignment_status,
+        assigned_at: row.assigned_at,
+        due_date: row.due_date,
+        report: {
+          report_id: row.report_id,
+          title: row.title,
+          description: row.description,
+          category_id: row.category_id,
+          category_name: getCategoryBilingual(row.category_id, row.category_name),
+          current_status: row.current_status,
+          submitted_at: row.submitted_at,
+          location: {
+            location_id: row.location_id,
+            latitude: Number(row.latitude),
+            longitude: Number(row.longitude),
+            address: row.address,
+            area_name: row.area_name,
+          },
+          reporter: {
+            full_name: row.reporter_name,
+            role: row.reporter_role,
+          },
+          evidence,
+          latest_analysis:
+            row.analysis_id && row.severity_level && priorityScore !== null && row.analyzed_at
+              ? {
+                  analysis_id: row.analysis_id,
+                  severity_level: row.severity_level,
+                  priority_score: priorityScore,
+                  priority_level: getPriorityLevelFromScore(priorityScore),
+                  analyzed_at: row.analyzed_at,
+                }
+              : null,
         },
-        reporter: {
-          full_name: row.reporter_name,
-          role: row.reporter_role,
-        },
-        evidence,
-        latest_analysis:
-          row.analysis_id && row.severity_level && row.priority_score !== null && row.analyzed_at
-            ? {
-                analysis_id: row.analysis_id,
-                severity_level: row.severity_level,
-                priority_score: row.priority_score,
-                priority_level: getPriorityLevelFromScore(row.priority_score),
-                analyzed_at: row.analyzed_at,
-              }
-            : null,
-      },
-      updates: queryUpdatesForAssignment(db, row.assignment_id),
-      history: queryHistoryForReport(db, row.report_id),
-    };
-  });
+        updates,
+        history,
+      };
+    })
+  );
 }
 
 // FR25 & FR26: Assigned Maintenance Team submits inspection, progress, or completion request
-export function submitMaintenanceUpdate(
-  db: DatabaseSync,
+export async function submitMaintenanceUpdate(
+  db: AppDatabase,
   actor: PublicUserAccount,
   assignmentIdRaw: string,
   input: {
     update_type?: unknown;
     remarks?: unknown;
   }
-): MaintenanceQueueItemDto {
+): Promise<MaintenanceQueueItemDto> {
   if (actor.role !== 'maintenance_team') {
     throw new MaintenanceServiceError(
       403,
@@ -1011,28 +1013,25 @@ export function submitMaintenanceUpdate(
   }
 
   const assignmentId = assignmentIdRaw.trim();
-  const assignment = db
-    .prepare(
-      `SELECT
-         ma.assignment_id, ma.report_id, ma.assigned_to, ma.assigned_by, ma.assignment_status,
-         r.current_status, r.title, l.area_name
-       FROM maintenance_assignments ma
-       JOIN problem_reports r ON r.report_id = ma.report_id
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE ma.assignment_id = ?`
-    )
-    .get(assignmentId) as
-    | {
-        assignment_id: string;
-        report_id: string;
-        assigned_to: string;
-        assigned_by: string;
-        assignment_status: AssignmentStatusValue;
-        current_status: ReportStatusValue;
-        title: string;
-        area_name: string;
-      }
-    | undefined;
+  const assignment = await db.get<{
+    assignment_id: string;
+    report_id: string;
+    assigned_to: string;
+    assigned_by: string;
+    assignment_status: AssignmentStatusValue;
+    current_status: ReportStatusValue;
+    title: string;
+    area_name: string;
+  }>(
+    `SELECT
+       ma.assignment_id, ma.report_id, ma.assigned_to, ma.assigned_by, ma.assignment_status,
+       r.current_status, r.title, l.area_name
+     FROM maintenance_assignments ma
+     JOIN problem_reports r ON r.report_id = ma.report_id
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE ma.assignment_id = ?`,
+    assignmentId
+  );
 
   if (!assignment) {
     throw new MaintenanceServiceError(404, 'ASSIGNMENT_NOT_FOUND', 'Maintenance assignment not found.');
@@ -1079,32 +1078,39 @@ export function submitMaintenanceUpdate(
       ? `[Completion Requested by ${actor.full_name}] ${remarks}`
       : `[Maintenance ${updateType} by ${actor.full_name}] ${remarks}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(
+  await db.transaction(async (tx) => {
+    await tx.run(
       `INSERT INTO maintenance_updates (
          update_id, assignment_id, updated_by, update_type, remarks, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(updateId, assignment.assignment_id, actor.user_id, updateType, remarks, nowIso);
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+      updateId,
+      assignment.assignment_id,
+      actor.user_id,
+      updateType,
+      remarks,
+      nowIso
+    );
 
     if (nextAssignmentStatus !== assignment.assignment_status) {
-      db.prepare(
-        `UPDATE maintenance_assignments SET assignment_status = ? WHERE assignment_id = ?`
-      ).run(nextAssignmentStatus, assignment.assignment_id);
+      await tx.run(
+        `UPDATE maintenance_assignments SET assignment_status = ? WHERE assignment_id = ?`,
+        nextAssignmentStatus,
+        assignment.assignment_id
+      );
     }
 
     if (nextReportStatus !== assignment.current_status) {
-      db.prepare(`UPDATE problem_reports SET current_status = ? WHERE report_id = ?`).run(
+      await tx.run(
+        `UPDATE problem_reports SET current_status = ? WHERE report_id = ?`,
         nextReportStatus,
         assignment.report_id
       );
     }
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO report_history (
          history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       historyId,
       assignment.report_id,
       actor.user_id,
@@ -1121,7 +1127,7 @@ export function submitMaintenanceUpdate(
         ? `Completion verification requested for ${assignment.report_id} (${assignment.area_name}) by ${actor.full_name}: ${remarks}`
         : `Maintenance ${updateType} update on ${assignment.report_id} (${assignment.area_name}) by ${actor.full_name}: ${remarks}`;
 
-    dispatchWorkflowAlerts(db, {
+    await dispatchWorkflowAlerts(tx, {
       reportId: assignment.report_id,
       areaName: assignment.area_name,
       summary,
@@ -1131,14 +1137,9 @@ export function submitMaintenanceUpdate(
       targetUserIds: [assignment.assigned_by],
       targetRoles: ['municipal_authority', 'administrator'],
     });
+  });
 
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
-
-  const allItems = listMaintenanceAssignments(db, actor);
+  const allItems = await listMaintenanceAssignments(db, actor);
   const updated = allItems.find((item) => item.assignment_id === assignment.assignment_id);
   if (!updated) {
     throw new MaintenanceServiceError(500, 'INTERNAL_ERROR', 'Updated assignment could not be loaded.');
@@ -1147,15 +1148,15 @@ export function submitMaintenanceUpdate(
 }
 
 // FR26: Authorized Municipal Authority or Administrator verifies completion request before resolving
-export function verifyReportResolution(
-  db: DatabaseSync,
+export async function verifyReportResolution(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string,
   input: {
     decision?: unknown;
     remarks?: unknown;
   }
-): AuthorityReviewDetailDto {
+): Promise<AuthorityReviewDetailDto> {
   if (!AUTHORITY_MUTATE_ROLES.includes(actor.role)) {
     throw new MaintenanceServiceError(
       403,
@@ -1183,21 +1184,18 @@ export function verifyReportResolution(
   }
 
   const reportId = reportIdRaw.trim();
-  const report = db
-    .prepare(
-      `SELECT r.report_id, r.current_status, r.title, l.area_name
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        current_status: ReportStatusValue;
-        title: string;
-        area_name: string;
-      }
-    | undefined;
+  const report = await db.get<{
+    report_id: string;
+    current_status: ReportStatusValue;
+    title: string;
+    area_name: string;
+  }>(
+    `SELECT r.report_id, r.current_status, r.title, l.area_name
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!report) {
     throw new MaintenanceServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
@@ -1211,15 +1209,14 @@ export function verifyReportResolution(
     );
   }
 
-  const completedAssignment = db
-    .prepare(
-      `SELECT assignment_id, assigned_to
-       FROM maintenance_assignments
-       WHERE report_id = ? AND assignment_status = 'completed'
-       ORDER BY assigned_at DESC, rowid DESC
-       LIMIT 1`
-    )
-    .get(report.report_id) as { assignment_id: string; assigned_to: string } | undefined;
+  const completedAssignment = await db.get<{ assignment_id: string; assigned_to: string }>(
+    `SELECT assignment_id, assigned_to
+     FROM maintenance_assignments
+     WHERE report_id = ? AND assignment_status = 'completed'
+     ORDER BY assigned_at DESC, assignment_id DESC
+     LIMIT 1`,
+    report.report_id
+  );
 
   if (!completedAssignment) {
     throw new MaintenanceServiceError(
@@ -1232,18 +1229,17 @@ export function verifyReportResolution(
   const nowIso = new Date().toISOString();
   const historyId = `hist_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
+  await db.transaction(async (tx) => {
     if (decision === 'approve_resolved') {
-      db.prepare(`UPDATE problem_reports SET current_status = 'resolved' WHERE report_id = ?`).run(
+      await tx.run(
+        `UPDATE problem_reports SET current_status = 'resolved' WHERE report_id = ?`,
         report.report_id
       );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO report_history (
            history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-         ) VALUES (?, ?, ?, ?, 'resolved', ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, ?, 'resolved', ?, ?)`,
         historyId,
         report.report_id,
         actor.user_id,
@@ -1252,7 +1248,7 @@ export function verifyReportResolution(
         nowIso
       );
 
-      dispatchWorkflowAlerts(db, {
+      await dispatchWorkflowAlerts(tx, {
         reportId: report.report_id,
         areaName: report.area_name,
         summary: `Report ${report.report_id} (${report.area_name}) verified and marked RESOLVED by ${actor.full_name}: ${remarks}`,
@@ -1265,19 +1261,20 @@ export function verifyReportResolution(
     } else {
       const reworkUpdateId = `upd_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 
-      db.prepare(
-        `UPDATE maintenance_assignments SET assignment_status = 'in_progress' WHERE assignment_id = ?`
-      ).run(completedAssignment.assignment_id);
+      await tx.run(
+        `UPDATE maintenance_assignments SET assignment_status = 'in_progress' WHERE assignment_id = ?`,
+        completedAssignment.assignment_id
+      );
 
-      db.prepare(`UPDATE problem_reports SET current_status = 'in_progress' WHERE report_id = ?`).run(
+      await tx.run(
+        `UPDATE problem_reports SET current_status = 'in_progress' WHERE report_id = ?`,
         report.report_id
       );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO maintenance_updates (
            update_id, assignment_id, updated_by, update_type, remarks, updated_at
-         ) VALUES (?, ?, ?, 'progress', ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, 'progress', ?, ?)`,
         reworkUpdateId,
         completedAssignment.assignment_id,
         actor.user_id,
@@ -1285,11 +1282,10 @@ export function verifyReportResolution(
         nowIso
       );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO report_history (
            history_id, report_id, changed_by, previous_status, new_status, remarks, changed_at
-         ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?)`
-      ).run(
+         ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?)`,
         historyId,
         report.report_id,
         actor.user_id,
@@ -1298,7 +1294,7 @@ export function verifyReportResolution(
         nowIso
       );
 
-      dispatchWorkflowAlerts(db, {
+      await dispatchWorkflowAlerts(tx, {
         reportId: report.report_id,
         areaName: report.area_name,
         summary: `Authority returned ${report.report_id} (${report.area_name}) for additional maintenance work: ${remarks}`,
@@ -1308,12 +1304,7 @@ export function verifyReportResolution(
         targetUserIds: [completedAssignment.assigned_to],
       });
     }
-
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  });
 
   return getAuthorityReviewDetail(db, actor, report.report_id);
 }

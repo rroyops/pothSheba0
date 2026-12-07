@@ -808,6 +808,33 @@ export class ApiClientError extends Error {
   }
 }
 
+export function normalizeApiBaseUrl(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === 'MY_API_URL') {
+    return '';
+  }
+  const withoutApiSuffix = trimmed.replace(/\/api$/i, '');
+  try {
+    const parsed = new URL(withoutApiSuffix);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, ''));
+  } catch {
+    return '';
+  }
+}
+
+export function resolveApiUrl(endpointPath: string, overrideBaseUrl?: string): string {
+  const normalizedPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  const rawBase =
+    overrideBaseUrl !== undefined
+      ? overrideBaseUrl
+      : (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL;
+  const baseUrl = normalizeApiBaseUrl(rawBase);
+  return baseUrl ? `${baseUrl}${normalizedPath}` : normalizedPath;
+}
+
 async function parseApiResponse<T>(response: Response): Promise<T> {
   let data: unknown = null;
   try {
@@ -823,7 +850,7 @@ async function parseApiResponse<T>(response: Response): Promise<T> {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetch(resolveApiUrl(url), {
     credentials: 'include',
     cache: 'no-store',
     ...init,
@@ -837,7 +864,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 async function requestFormData<T>(url: string, formData: FormData): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetch(resolveApiUrl(url), {
     method: 'POST',
     credentials: 'include',
     cache: 'no-store',
@@ -1022,7 +1049,9 @@ export const apiClient = {
     );
   },
   getEvidenceUrl(reportId: string, evidenceId: string): string {
-    return `/api/reports/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(evidenceId)}`;
+    return resolveApiUrl(
+      `/api/reports/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(evidenceId)}`
+    );
   },
   listIoTSensors(): Promise<{ sensors: IoTSensorRecord[] }> {
     return requestJson<{ sensors: IoTSensorRecord[] }>('/api/iot/sensors');

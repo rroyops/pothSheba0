@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import type { BilingualText } from '../../src/types/domain.ts';
+import type { AppDatabase } from '../db/types.ts';
 import type { ReportStatusValue, SeverityLevelValue, SrsRoleValue } from '../validation/validators.ts';
 import type { PublicUserAccount } from './authService.ts';
 
@@ -169,8 +169,8 @@ function buildAlertSummary(params: {
   }
 }
 
-export function dispatchWorkflowAlerts(
-  db: DatabaseSync,
+export async function dispatchWorkflowAlerts(
+  db: AppDatabase,
   params: {
     reportId: string;
     areaName: string;
@@ -181,14 +181,15 @@ export function dispatchWorkflowAlerts(
     targetUserIds?: string[];
     targetRoles?: SrsRoleValue[];
   }
-): number {
+): Promise<number> {
   const recipientIds = new Set<string>();
 
   for (const uid of params.targetUserIds ?? []) {
     if (uid && uid.trim()) {
-      const activeUser = db
-        .prepare(`SELECT user_id FROM user_accounts WHERE user_id = ? AND account_status = 'active'`)
-        .get(uid.trim()) as { user_id: string } | undefined;
+      const activeUser = await db.get<{ user_id: string }>(
+        `SELECT user_id FROM user_accounts WHERE user_id = ? AND account_status = 'active'`,
+        uid.trim()
+      );
       if (activeUser) {
         recipientIds.add(activeUser.user_id);
       }
@@ -197,12 +198,11 @@ export function dispatchWorkflowAlerts(
 
   if (params.targetRoles && params.targetRoles.length > 0) {
     const placeholders = params.targetRoles.map(() => '?').join(', ');
-    const roleUsers = db
-      .prepare(
-        `SELECT user_id FROM user_accounts
-         WHERE account_status = 'active' AND role IN (${placeholders})`
-      )
-      .all(...params.targetRoles) as Array<{ user_id: string }>;
+    const roleUsers = await db.all<{ user_id: string }>(
+      `SELECT user_id FROM user_accounts
+       WHERE account_status = 'active' AND role IN (${placeholders})`,
+      ...params.targetRoles
+    );
     for (const u of roleUsers) {
       recipientIds.add(u.user_id);
     }
@@ -211,14 +211,6 @@ export function dispatchWorkflowAlerts(
   if (recipientIds.size === 0) {
     return 0;
   }
-
-  const existingRowsStmt = db.prepare(
-    `SELECT message FROM alert_records WHERE report_id = ? AND user_id = ?`
-  );
-  const insertStmt = db.prepare(
-    `INSERT INTO alert_records (alert_id, report_id, user_id, alert_type, message, is_read, sent_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?)`
-  );
 
   const serializedMessage = serializeAlertMessage({
     summary: params.summary,
@@ -236,9 +228,11 @@ export function dispatchWorkflowAlerts(
   let createdCount = 0;
 
   for (const userId of recipientIds) {
-    const existingForUser = existingRowsStmt.all(params.reportId, userId) as Array<{
-      message: string;
-    }>;
+    const existingForUser = await db.all<{ message: string }>(
+      `SELECT message FROM alert_records WHERE report_id = ? AND user_id = ?`,
+      params.reportId,
+      userId
+    );
     const alreadySent = existingForUser.some(
       (row) => parseStoredAlertMessage(row.message).dedupe_key === params.dedupeKey
     );
@@ -247,7 +241,9 @@ export function dispatchWorkflowAlerts(
     }
 
     const alertId = `alt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    insertStmt.run(
+    await db.run(
+      `INSERT INTO alert_records (alert_id, report_id, user_id, alert_type, message, is_read, sent_at)
+       VALUES (?, ?, ?, ?, ?, 0, ?)`,
       alertId,
       params.reportId,
       userId,
@@ -261,8 +257,8 @@ export function dispatchWorkflowAlerts(
   return createdCount;
 }
 
-export function dispatchAlertsForReport(
-  db: DatabaseSync,
+export async function dispatchAlertsForReport(
+  db: AppDatabase,
   params: {
     reportId: string;
     areaName: string;
@@ -274,7 +270,7 @@ export function dispatchAlertsForReport(
     sensorId?: string | null;
     sensorMetric?: string | null;
   }
-): number {
+): Promise<number> {
   const uniqueTypes = Array.from(new Set(params.alertTypes)).filter((t) =>
     ALL_ALERT_TYPES.includes(t)
   );
@@ -282,27 +278,16 @@ export function dispatchAlertsForReport(
     return 0;
   }
 
-  const recipients = db
-    .prepare(
-      `SELECT user_id
-       FROM user_accounts
-       WHERE account_status = 'active'
-         AND role IN ('municipal_authority', 'traffic_safety', 'administrator')`
-    )
-    .all() as Array<{ user_id: string }>;
+  const recipients = await db.all<{ user_id: string }>(
+    `SELECT user_id
+     FROM user_accounts
+     WHERE account_status = 'active'
+       AND role IN ('municipal_authority', 'traffic_safety', 'administrator')`
+  );
 
   if (recipients.length === 0) {
     return 0;
   }
-
-  const existingStmt = db.prepare(
-    `SELECT alert_id, message FROM alert_records
-     WHERE report_id = ? AND user_id = ? AND alert_type = ?`
-  );
-  const insertStmt = db.prepare(
-    `INSERT INTO alert_records (alert_id, report_id, user_id, alert_type, message, is_read, sent_at)
-     VALUES (?, ?, ?, ?, ?, 0, ?)`
-  );
 
   let createdCount = 0;
   const sentAt = new Date().toISOString();
@@ -333,10 +318,13 @@ export function dispatchAlertsForReport(
     });
 
     for (const recipient of recipients) {
-      const existing = existingStmt.all(params.reportId, recipient.user_id, alertType) as Array<{
-        alert_id: string;
-        message: string;
-      }>;
+      const existing = await db.all<{ alert_id: string; message: string }>(
+        `SELECT alert_id, message FROM alert_records
+         WHERE report_id = ? AND user_id = ? AND alert_type = ?`,
+        params.reportId,
+        recipient.user_id,
+        alertType
+      );
       const hasCoreAlert = existing.some(
         (row) => parseStoredAlertMessage(row.message).workflow_event === null
       );
@@ -345,7 +333,9 @@ export function dispatchAlertsForReport(
       }
 
       const alertId = `alt_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      insertStmt.run(
+      await db.run(
+        `INSERT INTO alert_records (alert_id, report_id, user_id, alert_type, message, is_read, sent_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)`,
         alertId,
         params.reportId,
         recipient.user_id,
@@ -394,7 +384,7 @@ function mapRawAlertRow(row: RawAlertRow): AlertRecordDto {
     sensor_id: parsed.sensor_id,
     sensor_metric: parsed.sensor_metric,
     workflow_event: parsed.workflow_event ?? null,
-    is_read: row.is_read === 1,
+    is_read: Number(row.is_read) === 1,
     sent_at: row.sent_at,
     report: {
       report_id: row.report_id,
@@ -403,32 +393,31 @@ function mapRawAlertRow(row: RawAlertRow): AlertRecordDto {
       category_name: catMeta?.category_name ?? { bn: row.category_name, en: row.category_name },
       current_status: row.current_status,
       area_name: row.area_name,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
     },
   };
 }
 
-export function getUnreadAlertCount(db: DatabaseSync, userId: string): number {
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt
-       FROM alert_records
-       WHERE user_id = ? AND is_read = 0`
-    )
-    .get(userId) as { cnt: number };
-  return row.cnt;
+export async function getUnreadAlertCount(db: AppDatabase, userId: string): Promise<number> {
+  const row = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt
+     FROM alert_records
+     WHERE user_id = ? AND is_read = 0`,
+    userId
+  );
+  return Number(row?.cnt ?? 0);
 }
 
-export function listUserAlerts(
-  db: DatabaseSync,
+export async function listUserAlerts(
+  db: AppDatabase,
   actor: PublicUserAccount,
   options?: { unread_only?: boolean; alert_type?: string; limit?: number }
-): {
+): Promise<{
   alerts: AlertRecordDto[];
   unreadCount: number;
   isAlertRecipientRole: boolean;
-} {
+}> {
   const conditions = ['a.user_id = ?'];
   const params: Array<string | number> = [actor.user_id];
 
@@ -449,43 +438,43 @@ export function listUserAlerts(
   const limit = Math.min(100, Math.max(1, Number.isFinite(limitRaw) ? limitRaw : 60));
   params.push(limit);
 
-  const rows = db
-    .prepare(
-      `SELECT
-         a.alert_id, a.report_id, a.user_id, a.alert_type, a.message, a.is_read, a.sent_at,
-         r.title AS report_title, r.category_id, c.category_name, r.current_status,
-         l.area_name, l.latitude, l.longitude
-       FROM alert_records a
-       JOIN problem_reports r ON r.report_id = a.report_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY a.is_read ASC, a.sent_at DESC, a.rowid DESC
-       LIMIT ?`
-    )
-    .all(...params) as unknown as RawAlertRow[];
+  const rows = await db.all<RawAlertRow>(
+    `SELECT
+       a.alert_id, a.report_id, a.user_id, a.alert_type, a.message, a.is_read, a.sent_at,
+       r.title AS report_title, r.category_id, c.category_name, r.current_status,
+       l.area_name, l.latitude, l.longitude
+     FROM alert_records a
+     JOIN problem_reports r ON r.report_id = a.report_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY a.is_read ASC, a.sent_at DESC, a.alert_id DESC
+     LIMIT ?`,
+    ...params
+  );
 
   return {
     alerts: rows.map(mapRawAlertRow),
-    unreadCount: getUnreadAlertCount(db, actor.user_id),
+    unreadCount: await getUnreadAlertCount(db, actor.user_id),
     isAlertRecipientRole: ALERT_RECIPIENT_ROLES.includes(actor.role),
   };
 }
 
-export function markAlertReadState(
-  db: DatabaseSync,
+export async function markAlertReadState(
+  db: AppDatabase,
   actor: PublicUserAccount,
   alertIdRaw: string,
   isRead: boolean
-): { alert: AlertRecordDto; unreadCount: number } {
+): Promise<{ alert: AlertRecordDto; unreadCount: number }> {
   const alertId = alertIdRaw.trim();
   if (!alertId) {
     throw new AlertServiceError(400, 'INVALID_ALERT_ID', 'Alert ID is required.');
   }
 
-  const existing = db
-    .prepare(`SELECT alert_id, user_id FROM alert_records WHERE alert_id = ?`)
-    .get(alertId) as { alert_id: string; user_id: string } | undefined;
+  const existing = await db.get<{ alert_id: string; user_id: string }>(
+    `SELECT alert_id, user_id FROM alert_records WHERE alert_id = ?`,
+    alertId
+  );
 
   if (!existing) {
     throw new AlertServiceError(404, 'ALERT_NOT_FOUND', 'Alert record not found.');
@@ -499,51 +488,56 @@ export function markAlertReadState(
     );
   }
 
-  db.prepare(`UPDATE alert_records SET is_read = ? WHERE alert_id = ? AND user_id = ?`).run(
+  await db.run(
+    `UPDATE alert_records SET is_read = ? WHERE alert_id = ? AND user_id = ?`,
     isRead ? 1 : 0,
     alertId,
     actor.user_id
   );
 
-  const updatedRow = db
-    .prepare(
-      `SELECT
-         a.alert_id, a.report_id, a.user_id, a.alert_type, a.message, a.is_read, a.sent_at,
-         r.title AS report_title, r.category_id, c.category_name, r.current_status,
-         l.area_name, l.latitude, l.longitude
-       FROM alert_records a
-       JOIN problem_reports r ON r.report_id = a.report_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE a.alert_id = ?`
-    )
-    .get(alertId) as unknown as RawAlertRow;
+  const updatedRow = await db.get<RawAlertRow>(
+    `SELECT
+       a.alert_id, a.report_id, a.user_id, a.alert_type, a.message, a.is_read, a.sent_at,
+       r.title AS report_title, r.category_id, c.category_name, r.current_status,
+       l.area_name, l.latitude, l.longitude
+     FROM alert_records a
+     JOIN problem_reports r ON r.report_id = a.report_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE a.alert_id = ?`,
+    alertId
+  );
+
+  if (!updatedRow) {
+    throw new AlertServiceError(404, 'ALERT_NOT_FOUND', 'Alert record not found.');
+  }
 
   return {
     alert: mapRawAlertRow(updatedRow),
-    unreadCount: getUnreadAlertCount(db, actor.user_id),
+    unreadCount: await getUnreadAlertCount(db, actor.user_id),
   };
 }
 
-export function markAllAlertsRead(
-  db: DatabaseSync,
+export async function markAllAlertsRead(
+  db: AppDatabase,
   actor: PublicUserAccount
-): { updatedCount: number; unreadCount: number } {
-  const result = db
-    .prepare(`UPDATE alert_records SET is_read = 1 WHERE user_id = ? AND is_read = 0`)
-    .run(actor.user_id);
+): Promise<{ updatedCount: number; unreadCount: number }> {
+  const result = await db.run(
+    `UPDATE alert_records SET is_read = 1 WHERE user_id = ? AND is_read = 0`,
+    actor.user_id
+  );
 
   return {
     updatedCount: Number(result.changes ?? 0),
-    unreadCount: getUnreadAlertCount(db, actor.user_id),
+    unreadCount: await getUnreadAlertCount(db, actor.user_id),
   };
 }
 
-export function evaluateAlertsForReport(
-  db: DatabaseSync,
+export async function evaluateAlertsForReport(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdRaw: string
-): { createdCount: number; unreadCount: number } {
+): Promise<{ createdCount: number; unreadCount: number }> {
   if (!ALERT_EVALUATE_ROLES.includes(actor.role)) {
     throw new AlertServiceError(
       403,
@@ -557,32 +551,29 @@ export function evaluateAlertsForReport(
     throw new AlertServiceError(400, 'INVALID_REPORT_ID', 'report_id is required.');
   }
 
-  const report = db
-    .prepare(
-      `SELECT
-         r.report_id, r.title, r.category_id, l.area_name,
-         a.severity_level, a.priority_score
-       FROM problem_reports r
-       JOIN location_data l ON l.location_id = r.location_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id
-         FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        title: string;
-        category_id: string;
-        area_name: string;
-        severity_level: SeverityLevelValue | null;
-        priority_score: number | null;
-      }
-    | undefined;
+  const report = await db.get<{
+    report_id: string;
+    title: string;
+    category_id: string;
+    area_name: string;
+    severity_level: SeverityLevelValue | null;
+    priority_score: number | null;
+  }>(
+    `SELECT
+       r.report_id, r.title, r.category_id, l.area_name,
+       a.severity_level, a.priority_score
+     FROM problem_reports r
+     JOIN location_data l ON l.location_id = r.location_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id
+       FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!report) {
     throw new AlertServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
@@ -598,30 +589,24 @@ export function evaluateAlertsForReport(
   if (
     report.severity_level === 'high' ||
     report.severity_level === 'critical' ||
-    (report.priority_score !== null && report.priority_score >= 60)
+    (report.priority_score !== null && Number(report.priority_score) >= 60)
   ) {
     alertTypes.push('high_priority');
   }
 
-  let createdCount = 0;
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    createdCount = dispatchAlertsForReport(db, {
+  const createdCount = await db.transaction(async (tx) =>
+    dispatchAlertsForReport(tx, {
       reportId: report.report_id,
       areaName: report.area_name,
       title: report.title,
       alertTypes,
       severityLevel: report.severity_level,
-      priorityScore: report.priority_score,
-    });
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+      priorityScore: report.priority_score !== null ? Number(report.priority_score) : null,
+    })
+  );
 
   return {
     createdCount,
-    unreadCount: getUnreadAlertCount(db, actor.user_id),
+    unreadCount: await getUnreadAlertCount(db, actor.user_id),
   };
 }

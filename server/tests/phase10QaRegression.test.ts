@@ -136,11 +136,11 @@ test('Phase 10 QA: Guest and all 6 stakeholder roles receive expected 200/403 st
   process.env.SESSION_SECRET = 'pothsheba_phase10_qa_regression_test_secret_0123456';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   resetSessionRevocationCacheForTests();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp({
     rateLimits: {
@@ -380,7 +380,7 @@ test('Phase 10 QA: Guest and all 6 stakeholder roles receive expected 200/403 st
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    closeDatabase();
+    await closeDatabase();
     resetSessionRevocationCacheForTests();
     if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
     else process.env.DATABASE_PATH = prevDbPath;

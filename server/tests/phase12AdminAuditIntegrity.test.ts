@@ -43,10 +43,10 @@ async function startIsolatedPhase12Server() {
   process.env.SESSION_SECRET = 'pothsheba_phase12_super_secret_key_987654321';
   delete process.env.GEMINI_API_KEY;
 
-  closeDatabase();
+  await closeDatabase();
   const db = createDatabaseConnection(dbPath);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp();
   const server = app.listen(0, '127.0.0.1');
@@ -63,7 +63,7 @@ async function startIsolatedPhase12Server() {
     dbPath,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
       if (prevUploadsDir === undefined) delete process.env.UPLOADS_DIR;
@@ -471,9 +471,13 @@ test('Phase 12 Admin Panel Data Integrity, Governance Audit Trail, Self-Protecti
   const auditFinalJson = JSON.parse(auditFinalText) as typeof auditBefore;
   assert.equal(auditFinalJson.summary.total_history_records, 1);
 
-  const govLogFile = `${srv.dbPath}.governance-audit.jsonl`;
-  assert.equal(fs.existsSync(govLogFile), true);
-  const rawLogFileContent = fs.readFileSync(govLogFile, 'utf8');
+  const checkDb = createDatabaseConnection(srv.dbPath);
+  const govRows = await checkDb.all<Record<string, unknown>>(
+    `SELECT * FROM governance_audit_logs`
+  );
+  await checkDb.close();
+  assert.ok(govRows.length >= 1, 'Expected governance_audit_logs rows persisted in DB');
+  const rawLogFileContent = JSON.stringify(govRows);
 
   for (const forbidden of [
     adminPassword,
@@ -486,7 +490,7 @@ test('Phase 12 Admin Panel Data Integrity, Governance Audit Trail, Self-Protecti
     'alpha.mun@pothsheba.bd',
   ]) {
     assert.equal(auditFinalText.includes(forbidden), false, `API leaked secret/PII: ${forbidden}`);
-    assert.equal(rawLogFileContent.includes(forbidden), false, `Log file leaked secret/PII: ${forbidden}`);
+    assert.equal(rawLogFileContent.includes(forbidden), false, `Audit table leaked secret/PII: ${forbidden}`);
   }
 });
 

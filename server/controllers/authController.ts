@@ -28,14 +28,18 @@ function handleAuthError(res: Response, err: unknown): void {
   res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
 }
 
-export function getBootstrapStatusHandler(_req: Request, res: Response): void {
-  const db = getDatabase();
-  res.status(200).json({
-    needsAdminBootstrap: needsAdminBootstrap(db),
-  });
+export async function getBootstrapStatusHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const db = getDatabase();
+    res.status(200).json({
+      needsAdminBootstrap: await needsAdminBootstrap(db),
+    });
+  } catch (err) {
+    handleAuthError(res, err);
+  }
 }
 
-export function bootstrapAdminHandler(req: Request, res: Response): void {
+export async function bootstrapAdminHandler(req: Request, res: Response): Promise<void> {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const validation = validateSignUpPayload({
     full_name: body.full_name,
@@ -54,11 +58,11 @@ export function bootstrapAdminHandler(req: Request, res: Response): void {
   }
 
   try {
-    const existingToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-    revokeSessionToken(existingToken);
-
     const db = getDatabase();
-    const user = bootstrapFirstAdministrator(db, {
+    const existingToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
+    await revokeSessionToken(db, existingToken);
+
+    const user = await bootstrapFirstAdministrator(db, {
       full_name: String(body.full_name),
       email: String(body.email),
       phone: String(body.phone),
@@ -73,7 +77,7 @@ export function bootstrapAdminHandler(req: Request, res: Response): void {
   }
 }
 
-export function signUpHandler(req: Request, res: Response): void {
+export async function signUpHandler(req: Request, res: Response): Promise<void> {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const validation = validateSignUpPayload({
     full_name: body.full_name,
@@ -93,7 +97,7 @@ export function signUpHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const user = registerCitizen(db, {
+    const user = await registerCitizen(db, {
       full_name: String(body.full_name),
       email: String(body.email),
       phone: String(body.phone),
@@ -103,7 +107,7 @@ export function signUpHandler(req: Request, res: Response): void {
 
     // Prevent session fixation by revoking any prior cookie and issuing a fresh session ID
     const existingToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-    revokeSessionToken(existingToken);
+    await revokeSessionToken(db, existingToken);
 
     const token = createSessionToken(user.user_id, user.role);
     setSessionCookie(req, res, token);
@@ -113,7 +117,7 @@ export function signUpHandler(req: Request, res: Response): void {
   }
 }
 
-export function loginHandler(req: Request, res: Response): void {
+export async function loginHandler(req: Request, res: Response): Promise<void> {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const validation = validateLoginPayload({
     email: body.email,
@@ -131,11 +135,11 @@ export function loginHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const user = authenticateUser(db, String(body.email), String(body.password));
+    const user = await authenticateUser(db, String(body.email), String(body.password));
 
     // Rotate session ID on every login to prevent session fixation
     const existingToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-    revokeSessionToken(existingToken);
+    await revokeSessionToken(db, existingToken);
 
     const token = createSessionToken(user.user_id, user.role);
     setSessionCookie(req, res, token);
@@ -145,34 +149,46 @@ export function loginHandler(req: Request, res: Response): void {
   }
 }
 
-export function logoutHandler(req: Request, res: Response): void {
+export async function logoutHandler(req: Request, res: Response): Promise<void> {
   const existingToken = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-  revokeSessionToken(existingToken);
+  try {
+    const db = getDatabase();
+    await revokeSessionToken(db, existingToken);
+  } catch {
+    // Always clear session cookie on logout even if revocation lookup fails
+  }
   clearSessionCookie(req, res);
   res.status(200).json({ ok: true });
 }
 
-export function getSessionHandler(req: Request, res: Response): void {
+export async function getSessionHandler(req: Request, res: Response): Promise<void> {
   const token = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    if (token) {
+  if (!token) {
+    res.status(200).json({ authenticated: false, user: null });
+    return;
+  }
+
+  try {
+    const db = getDatabase();
+    const payload = await verifySessionToken(db, token);
+    if (!payload) {
       clearSessionCookie(req, res);
+      res.status(200).json({ authenticated: false, user: null });
+      return;
     }
-    res.status(200).json({ authenticated: false, user: null });
-    return;
-  }
 
-  const db = getDatabase();
-  const user = getPublicUserById(db, payload.uid);
-  if (!user || user.account_status !== 'active' || user.role !== payload.role) {
-    revokeSessionToken(token);
-    clearSessionCookie(req, res);
-    res.status(200).json({ authenticated: false, user: null });
-    return;
-  }
+    const user = await getPublicUserById(db, payload.uid);
+    if (!user || user.account_status !== 'active' || user.role !== payload.role) {
+      await revokeSessionToken(db, token);
+      clearSessionCookie(req, res);
+      res.status(200).json({ authenticated: false, user: null });
+      return;
+    }
 
-  res.status(200).json({ authenticated: true, user });
+    res.status(200).json({ authenticated: true, user });
+  } catch (err) {
+    handleAuthError(res, err);
+  }
 }
 
 export function getMeHandler(req: Request, res: Response): void {

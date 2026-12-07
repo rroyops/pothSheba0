@@ -442,7 +442,7 @@ export function StatusDonutChart({
       isEmpty={total === 0}
       emptyMessage={t.analyticsPage.charts.empty}
     >
-      <div className="flex flex-col sm:flex-row items-center gap-6">
+      <div className="flex flex-col items-center gap-5">
         <div className="relative shrink-0">
           <svg
             width={size}
@@ -491,7 +491,7 @@ export function StatusDonutChart({
           </div>
         </div>
 
-        <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs">
+        <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
           {segments.map((seg) => (
             <button
               key={seg.status}

@@ -9,7 +9,7 @@ import {
   getRoleDashboardOverview,
 } from '../services/dashboardService.ts';
 
-export function getDashboardOverviewHandler(req: Request, res: Response): void {
+export async function getDashboardOverviewHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -17,7 +17,7 @@ export function getDashboardOverviewHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const overview = getRoleDashboardOverview(db, req.authUser);
+    const overview = await getRoleDashboardOverview(db, req.authUser);
     res.status(200).json({ overview });
   } catch (err) {
     if (err instanceof DashboardServiceError) {
@@ -29,7 +29,7 @@ export function getDashboardOverviewHandler(req: Request, res: Response): void {
   }
 }
 
-export function getDashboardChartsHandler(req: Request, res: Response): void {
+export async function getDashboardChartsHandler(req: Request, res: Response): Promise<void> {
   if (!req.authUser) {
     res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
     return;
@@ -37,7 +37,7 @@ export function getDashboardChartsHandler(req: Request, res: Response): void {
 
   try {
     const db = getDatabase();
-    const charts = getRoleScopedAnalyticsCharts(db, req.authUser, {
+    const charts = await getRoleScopedAnalyticsCharts(db, req.authUser, {
       date_from: typeof req.query.date_from === 'string' ? req.query.date_from : undefined,
       date_to: typeof req.query.date_to === 'string' ? req.query.date_to : undefined,
       category_id: typeof req.query.category_id === 'string' ? req.query.category_id : undefined,

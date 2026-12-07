@@ -45,11 +45,11 @@ async function startIsolatedSecurityServer(appOptions?: CreateApiAppOptions) {
   process.env.UPLOADS_DIR = uploadsDir;
   process.env.SESSION_SECRET = 'pothsheba_phase8_security_test_secret_0123456789';
 
-  closeDatabase();
+  await closeDatabase();
   resetSessionRevocationCacheForTests();
   const db = createDatabaseConnection(process.env.DATABASE_PATH);
-  runMigrations(db);
-  db.close();
+  await runMigrations(db);
+  await db.close();
 
   const app = createApiApp(appOptions);
   const server = app.listen(0, '127.0.0.1');
@@ -68,7 +68,7 @@ async function startIsolatedSecurityServer(appOptions?: CreateApiAppOptions) {
     sessionSecret: process.env.SESSION_SECRET,
     cleanup: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      closeDatabase();
+      await closeDatabase();
       resetSessionRevocationCacheForTests();
       if (prevDbPath === undefined) delete process.env.DATABASE_PATH;
       else process.env.DATABASE_PATH = prevDbPath;
@@ -184,13 +184,6 @@ test('Session security: expiration, tampered signatures, durable logout revocati
       },
       sessionSecret
     );
-    assert.equal(verifySessionToken(expiredToken), null);
-    const expiredMe = await fetch(`${baseUrl}/api/auth/me`, {
-      headers: { Cookie: `${SESSION_COOKIE_NAME}=${expiredToken}` },
-    });
-    assert.equal(expiredMe.status, 401);
-
-    // Tampered signature / payload rejected cleanly
     const validRawToken = decodeURIComponent(citizenCookie.split('=')[1]);
     const [encodedPart, sigPart] = validRawToken.split('.');
     const tamperedPayload = Buffer.from(
@@ -203,8 +196,21 @@ test('Session security: expiration, tampered signatures, durable logout revocati
       }),
       'utf8'
     ).toString('base64url');
-    assert.equal(verifySessionToken(`${tamperedPayload}.${sigPart}`), null);
-    assert.equal(verifySessionToken(`${encodedPart}.invalid_signature`), null);
+
+    const checkVerifyDb = createDatabaseConnection(env.dbPath);
+    try {
+      assert.equal(await verifySessionToken(checkVerifyDb, expiredToken), null);
+      const expiredMe = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Cookie: `${SESSION_COOKIE_NAME}=${expiredToken}` },
+      });
+      assert.equal(expiredMe.status, 401);
+
+      // Tampered signature / payload rejected cleanly
+      assert.equal(await verifySessionToken(checkVerifyDb, `${tamperedPayload}.${sigPart}`), null);
+      assert.equal(await verifySessionToken(checkVerifyDb, `${encodedPart}.invalid_signature`), null);
+    } finally {
+      await checkVerifyDb.close();
+    }
     const tamperedMe = await fetch(`${baseUrl}/api/auth/me`, {
       headers: { Cookie: `${SESSION_COOKIE_NAME}=${tamperedPayload}.${sigPart}` },
     });
@@ -538,26 +544,23 @@ test('Database integrity: normalized phone uniqueness blocks formatting variants
       assert.equal(((await dupRes.json()) as { code: string }).code, 'DUPLICATE_PHONE');
     }
 
-    // Verify SQLite unique index enforces uniqueness directly at DB layer too
+    // Verify DB unique index enforces uniqueness directly at DB layer too
     const checkDb = createDatabaseConnection(dbPath);
-    assert.throws(() => {
-      checkDb
-        .prepare(
-          `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          'usr_raw_dup',
-          'Direct SQL Bypass',
-          'rawdup@pothsheba.bd',
-          '01711 000055',
-          'scrypt$salt$hash',
-          'citizen',
-          'active',
-          new Date().toISOString()
-        );
+    await assert.rejects(async () => {
+      await checkDb.run(
+        `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        'usr_raw_dup',
+        'Direct SQL Bypass',
+        'rawdup@pothsheba.bd',
+        '01711 000055',
+        'scrypt$salt$hash',
+        'citizen',
+        'active',
+        new Date().toISOString()
+      );
     });
-    checkDb.close();
+    await checkDb.close();
   } finally {
     await env.cleanup();
   }
@@ -573,44 +576,62 @@ test('Database integrity: normalized phone uniqueness blocks formatting variants
       path.resolve(process.cwd(), 'server', 'db', 'migrations', '002_seed_categories.sql'),
       'utf8'
     );
-    legacyDb.exec(schemaSql);
-    legacyDb.exec(seedSql);
-    legacyDb.exec('PRAGMA user_version = 2;');
+    await legacyDb.exec(schemaSql);
+    await legacyDb.exec(seedSql);
+    await legacyDb.exec('PRAGMA user_version = 2;');
 
     // Insert legacy duplicate normalized phone rows before v3 migration
-    legacyDb
-      .prepare(
-        `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run('leg_1', 'Legacy One', 'leg1@test.bd', '+8801711000077', 'scrypt$a$b', 'citizen', 'active', '2026-01-01T00:00:00Z');
-    legacyDb
-      .prepare(
-        `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run('leg_2', 'Legacy Two', 'leg2@test.bd', '01711-000077', 'scrypt$c$d', 'citizen', 'active', '2026-01-02T00:00:00Z');
+    await legacyDb.run(
+      `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      'leg_1',
+      'Legacy One',
+      'leg1@test.bd',
+      '+8801711000077',
+      'scrypt$a$b',
+      'citizen',
+      'active',
+      '2026-01-01T00:00:00Z'
+    );
+    await legacyDb.run(
+      `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      'leg_2',
+      'Legacy Two',
+      'leg2@test.bd',
+      '01711-000077',
+      'scrypt$c$d',
+      'citizen',
+      'active',
+      '2026-01-02T00:00:00Z'
+    );
 
-    const migResult = runMigrations(legacyDb);
-    assert.equal(migResult.currentVersion, 3);
+    const migResult = await runMigrations(legacyDb);
+    assert.equal(migResult.currentVersion, 4);
 
     // Existing duplicate user accounts must be preserved untouched
-    const countRow = legacyDb
-      .prepare(`SELECT COUNT(*) AS cnt FROM user_accounts`)
-      .get() as { cnt: number };
+    const countRow = (await legacyDb.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM user_accounts`
+    ))!;
     assert.equal(countRow.cnt, 2);
 
     // Subsequent duplicate normalized phone insert is still blocked at DB trigger level
-    assert.throws(() => {
-      legacyDb
-        .prepare(
-          `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run('leg_3', 'New Dup', 'leg3@test.bd', '+880 1711 000077', 'scrypt$e$f', 'citizen', 'active', '2026-01-03T00:00:00Z');
+    await assert.rejects(async () => {
+      await legacyDb.run(
+        `INSERT INTO user_accounts (user_id, full_name, email, phone, password_hash, role, account_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        'leg_3',
+        'New Dup',
+        'leg3@test.bd',
+        '+880 1711 000077',
+        'scrypt$e$f',
+        'citizen',
+        'active',
+        '2026-01-03T00:00:00Z'
+      );
     }, /DUPLICATE_NORMALIZED_PHONE/);
   } finally {
-    legacyDb.close();
+    await legacyDb.close();
   }
 });
 

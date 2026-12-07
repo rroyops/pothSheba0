@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import { isUniqueConstraintError } from '../db/connection.ts';
+import type { AppDatabase } from '../db/types.ts';
 import { appendGovernanceAuditLog } from '../security/governanceAudit.ts';
 import { hashPassword, verifyPassword } from '../security/password.ts';
 import {
@@ -86,47 +87,53 @@ function toPublicUser(row: UserAccountRow): PublicUserAccount {
   };
 }
 
-function findUserByEmail(db: DatabaseSync, normalizedEmail: string): UserAccountRow | undefined {
-  return db
-    .prepare(
-      `SELECT user_id, full_name, email, phone, password_hash, role, account_status, created_at
-       FROM user_accounts
-       WHERE lower(email) = ?`
-    )
-    .get(normalizedEmail) as UserAccountRow | undefined;
+async function findUserByEmail(
+  db: AppDatabase,
+  normalizedEmail: string
+): Promise<UserAccountRow | undefined> {
+  return db.get<UserAccountRow>(
+    `SELECT user_id, full_name, email, phone, password_hash, role, account_status, created_at
+     FROM user_accounts
+     WHERE lower(email) = ?`,
+    normalizedEmail
+  );
 }
 
-function findUserByPhone(db: DatabaseSync, rawPhone: string): UserAccountRow | undefined {
+async function findUserByPhone(
+  db: AppDatabase,
+  rawPhone: string
+): Promise<UserAccountRow | undefined> {
   const normalizedPhone = normalizePhoneNumber(rawPhone);
-  return db
-    .prepare(
-      `SELECT user_id, full_name, email, phone, password_hash, role, account_status, created_at
-       FROM user_accounts
-       WHERE (${NORMALIZED_PHONE_SQL}) = ?`
-    )
-    .get(normalizedPhone) as UserAccountRow | undefined;
+  return db.get<UserAccountRow>(
+    `SELECT user_id, full_name, email, phone, password_hash, role, account_status, created_at
+     FROM user_accounts
+     WHERE (${NORMALIZED_PHONE_SQL}) = ?`,
+    normalizedPhone
+  );
 }
 
-export function getPublicUserById(db: DatabaseSync, userId: string): PublicUserAccount | null {
-  const row = db
-    .prepare(
-      `SELECT user_id, full_name, email, phone, role, account_status, created_at
-       FROM user_accounts
-       WHERE user_id = ?`
-    )
-    .get(userId) as PublicUserAccount | undefined;
+export async function getPublicUserById(
+  db: AppDatabase,
+  userId: string
+): Promise<PublicUserAccount | null> {
+  const row = await db.get<PublicUserAccount>(
+    `SELECT user_id, full_name, email, phone, role, account_status, created_at
+     FROM user_accounts
+     WHERE user_id = ?`,
+    userId
+  );
   return row ?? null;
 }
 
-export function needsAdminBootstrap(db: DatabaseSync): boolean {
-  const row = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM user_accounts WHERE role = 'administrator'`)
-    .get() as { cnt: number };
-  return (row?.cnt ?? 0) === 0;
+export async function needsAdminBootstrap(db: AppDatabase): Promise<boolean> {
+  const row = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM user_accounts WHERE role = 'administrator'`
+  );
+  return Number(row?.cnt ?? 0) === 0;
 }
 
-function insertUserAccount(
-  db: DatabaseSync,
+async function insertUserAccount(
+  db: AppDatabase,
   input: {
     full_name: string;
     email: string;
@@ -135,15 +142,15 @@ function insertUserAccount(
     role: SrsRoleValue;
     account_status: AccountStatusValue;
   }
-): PublicUserAccount {
+): Promise<PublicUserAccount> {
   const fullName = input.full_name.trim();
   const email = input.email.trim().toLowerCase();
   const phone = normalizePhoneNumber(input.phone);
 
-  if (findUserByEmail(db, email)) {
+  if (await findUserByEmail(db, email)) {
     throw new AuthServiceError(409, 'DUPLICATE_EMAIL', 'An account with this email already exists.');
   }
-  if (findUserByPhone(db, phone)) {
+  if (await findUserByPhone(db, phone)) {
     throw new AuthServiceError(409, 'DUPLICATE_PHONE', 'An account with this phone number already exists.');
   }
 
@@ -152,21 +159,35 @@ function insertUserAccount(
   const createdAt = new Date().toISOString();
 
   try {
-    db.prepare(
+    await db.run(
       `INSERT INTO user_accounts (
          user_id, full_name, email, phone, password_hash, role, account_status, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(userId, fullName, email, phone, passwordHash, input.role, input.account_status, createdAt);
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      userId,
+      fullName,
+      email,
+      phone,
+      passwordHash,
+      input.role,
+      input.account_status,
+      createdAt
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    if (msg.includes('user_accounts.email')) {
+    const pgConstraint = (err as { constraint?: unknown })?.constraint;
+    if (msg.includes('user_accounts.email') || pgConstraint === 'user_accounts_email_key') {
       throw new AuthServiceError(409, 'DUPLICATE_EMAIL', 'An account with this email already exists.');
     }
     if (
       msg.includes('idx_user_accounts_normalized_phone') ||
       msg.includes('DUPLICATE_NORMALIZED_PHONE') ||
-      msg.includes('user_accounts.phone')
+      msg.includes('user_accounts.phone') ||
+      pgConstraint === 'idx_user_accounts_normalized_phone' ||
+      isUniqueConstraintError(err)
     ) {
+      if (await findUserByEmail(db, email)) {
+        throw new AuthServiceError(409, 'DUPLICATE_EMAIL', 'An account with this email already exists.');
+      }
       throw new AuthServiceError(409, 'DUPLICATE_PHONE', 'An account with this phone number already exists.');
     }
     throw err;
@@ -183,8 +204,8 @@ function insertUserAccount(
   };
 }
 
-export function registerCitizen(
-  db: DatabaseSync,
+export async function registerCitizen(
+  db: AppDatabase,
   input: {
     full_name: string;
     email: string;
@@ -192,7 +213,7 @@ export function registerCitizen(
     password: string;
     requestedRole?: unknown;
   }
-): PublicUserAccount {
+): Promise<PublicUserAccount> {
   if (input.requestedRole !== undefined && input.requestedRole !== 'citizen') {
     throw new AuthServiceError(
       403,
@@ -211,19 +232,17 @@ export function registerCitizen(
   });
 }
 
-export function bootstrapFirstAdministrator(
-  db: DatabaseSync,
+export async function bootstrapFirstAdministrator(
+  db: AppDatabase,
   input: {
     full_name: string;
     email: string;
     phone: string;
     password: string;
   }
-): PublicUserAccount {
-  db.exec('BEGIN IMMEDIATE;');
-  let admin: PublicUserAccount;
-  try {
-    if (!needsAdminBootstrap(db)) {
+): Promise<PublicUserAccount> {
+  const admin = await db.transaction(async (tx) => {
+    if (!(await needsAdminBootstrap(tx))) {
       throw new AuthServiceError(
         409,
         'BOOTSTRAP_ALREADY_COMPLETED',
@@ -231,7 +250,7 @@ export function bootstrapFirstAdministrator(
       );
     }
 
-    admin = insertUserAccount(db, {
+    return insertUserAccount(tx, {
       full_name: input.full_name,
       email: input.email,
       phone: input.phone,
@@ -239,14 +258,9 @@ export function bootstrapFirstAdministrator(
       role: 'administrator',
       account_status: 'active',
     });
+  });
 
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
-
-  appendGovernanceAuditLog(db, {
+  await appendGovernanceAuditLog(db, {
     actor_id: admin.user_id,
     actor_name: admin.full_name,
     actor_role: 'administrator',
@@ -259,13 +273,13 @@ export function bootstrapFirstAdministrator(
   return admin;
 }
 
-export function authenticateUser(
-  db: DatabaseSync,
+export async function authenticateUser(
+  db: AppDatabase,
   emailRaw: string,
   password: string
-): PublicUserAccount {
+): Promise<PublicUserAccount> {
   const email = emailRaw.trim().toLowerCase();
-  const row = findUserByEmail(db, email);
+  const row = await findUserByEmail(db, email);
 
   if (!row || !verifyPassword(password, row.password_hash)) {
     throw new AuthServiceError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
@@ -282,20 +296,18 @@ export function authenticateUser(
   return toPublicUser(row);
 }
 
-export function listUsers(db: DatabaseSync): PublicUserAccount[] {
-  return db
-    .prepare(
-      `SELECT user_id, full_name, email, phone, role, account_status, created_at
-       FROM user_accounts
-       ORDER BY created_at DESC, rowid DESC`
-    )
-    .all() as unknown as PublicUserAccount[];
+export async function listUsers(db: AppDatabase): Promise<PublicUserAccount[]> {
+  return db.all<PublicUserAccount>(
+    `SELECT user_id, full_name, email, phone, role, account_status, created_at
+     FROM user_accounts
+     ORDER BY created_at DESC, user_id DESC`
+  );
 }
 
-export function listAdminUsersDirectory(
-  db: DatabaseSync,
+export async function listAdminUsersDirectory(
+  db: AppDatabase,
   filters?: AdminUserDirectoryFilters
-): AdminUserDirectoryResult {
+): Promise<AdminUserDirectoryResult> {
   const conditions: string[] = [];
   const params: Array<string | number> = [];
 
@@ -327,8 +339,8 @@ export function listAdminUsersDirectory(
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   const sortMap: Record<string, string> = {
-    newest: 'created_at DESC, rowid DESC',
-    oldest: 'created_at ASC, rowid ASC',
+    newest: 'created_at DESC, user_id DESC',
+    oldest: 'created_at ASC, user_id ASC',
     name_asc: 'lower(full_name) ASC, created_at DESC',
     name_desc: 'lower(full_name) DESC, created_at DESC',
     role_asc: 'role ASC, lower(full_name) ASC',
@@ -338,9 +350,10 @@ export function listAdminUsersDirectory(
   const pageSizeRaw = filters?.page_size ?? 25;
   const pageSize = Math.min(100, Math.max(1, Number.isFinite(pageSizeRaw) ? Math.floor(pageSizeRaw) : 25));
 
-  const countRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM user_accounts ${whereClause}`)
-    .get(...params) as { cnt: number };
+  const countRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM user_accounts ${whereClause}`,
+    ...params
+  );
   const total = Number(countRow?.cnt ?? 0);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -348,31 +361,30 @@ export function listAdminUsersDirectory(
   const page = Math.min(totalPages, Math.max(1, Number.isFinite(pageRaw) ? Math.floor(pageRaw) : 1));
   const offset = (page - 1) * pageSize;
 
-  const users = db
-    .prepare(
-      `SELECT user_id, full_name, email, phone, role, account_status, created_at
-       FROM user_accounts
-       ${whereClause}
-       ORDER BY ${orderBy}
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, pageSize, offset) as unknown as PublicUserAccount[];
+  const users = await db.all<PublicUserAccount>(
+    `SELECT user_id, full_name, email, phone, role, account_status, created_at
+     FROM user_accounts
+     ${whereClause}
+     ORDER BY ${orderBy}
+     LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
 
-  const summaryRow = db
-    .prepare(
-      `SELECT
-         COUNT(*) AS total_users,
-         COALESCE(SUM(CASE WHEN account_status = 'active' THEN 1 ELSE 0 END), 0) AS active_users,
-         COALESCE(SUM(CASE WHEN account_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_users,
-         COALESCE(SUM(CASE WHEN account_status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_users
-       FROM user_accounts`
-    )
-    .get() as {
+  const summaryRow = await db.get<{
     total_users: number;
     active_users: number;
     pending_users: number;
     suspended_users: number;
-  };
+  }>(
+    `SELECT
+       COUNT(*) AS total_users,
+       COALESCE(SUM(CASE WHEN account_status = 'active' THEN 1 ELSE 0 END), 0) AS active_users,
+       COALESCE(SUM(CASE WHEN account_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_users,
+       COALESCE(SUM(CASE WHEN account_status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended_users
+     FROM user_accounts`
+  );
 
   return {
     users,
@@ -391,8 +403,8 @@ export function listAdminUsersDirectory(
   };
 }
 
-export function createUserByAdmin(
-  db: DatabaseSync,
+export async function createUserByAdmin(
+  db: AppDatabase,
   input: {
     full_name: string;
     email: string;
@@ -402,7 +414,7 @@ export function createUserByAdmin(
     account_status?: unknown;
   },
   actingAdmin?: PublicUserAccount
-): PublicUserAccount {
+): Promise<PublicUserAccount> {
   if (typeof input.role !== 'string' || !ALL_SRS_ROLES.includes(input.role as SrsRoleValue)) {
     throw new AuthServiceError(400, 'INVALID_ROLE', 'Invalid SRS user role.');
   }
@@ -415,7 +427,7 @@ export function createUserByAdmin(
     throw new AuthServiceError(400, 'INVALID_ACCOUNT_STATUS', 'Invalid account status.');
   }
 
-  const created = insertUserAccount(db, {
+  const created = await insertUserAccount(db, {
     full_name: input.full_name,
     email: input.email,
     phone: input.phone,
@@ -424,7 +436,7 @@ export function createUserByAdmin(
     account_status: statusRaw as AccountStatusValue,
   });
 
-  appendGovernanceAuditLog(db, {
+  await appendGovernanceAuditLog(db, {
     actor_id: actingAdmin?.user_id ?? 'system_admin',
     actor_name: actingAdmin?.full_name ?? 'System Administrator',
     actor_role: actingAdmin?.role ?? 'administrator',
@@ -437,8 +449,8 @@ export function createUserByAdmin(
   return created;
 }
 
-export function updateUserByAdmin(
-  db: DatabaseSync,
+export async function updateUserByAdmin(
+  db: AppDatabase,
   targetUserId: string,
   actingAdminId: string,
   patch: {
@@ -446,8 +458,8 @@ export function updateUserByAdmin(
     account_status?: unknown;
   },
   actingAdmin?: PublicUserAccount
-): PublicUserAccount {
-  const existing = getPublicUserById(db, targetUserId);
+): Promise<PublicUserAccount> {
+  const existing = await getPublicUserById(db, targetUserId);
   if (!existing) {
     throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user account not found.');
   }
@@ -472,7 +484,6 @@ export function updateUserByAdmin(
     nextStatus = patch.account_status as AccountStatusValue;
   }
 
-  // Self-protection always runs before count checks so an admin cannot demote or suspend themselves
   if (targetUserId === actingAdminId) {
     if (nextRole !== existing.role) {
       throw new AuthServiceError(
@@ -495,12 +506,10 @@ export function updateUserByAdmin(
     existing.account_status === 'active' &&
     (nextRole !== 'administrator' || nextStatus !== 'active')
   ) {
-    const activeAdmins = db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM user_accounts WHERE role = 'administrator' AND account_status = 'active'`
-      )
-      .get() as { cnt: number };
-    if ((activeAdmins?.cnt ?? 0) <= 1) {
+    const activeAdmins = await db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM user_accounts WHERE role = 'administrator' AND account_status = 'active'`
+    );
+    if (Number(activeAdmins?.cnt ?? 0) <= 1) {
       throw new AuthServiceError(
         409,
         'LAST_ACTIVE_ADMIN',
@@ -509,7 +518,8 @@ export function updateUserByAdmin(
     }
   }
 
-  db.prepare(`UPDATE user_accounts SET role = ?, account_status = ? WHERE user_id = ?`).run(
+  await db.run(
+    `UPDATE user_accounts SET role = ?, account_status = ? WHERE user_id = ?`,
     nextRole,
     nextStatus,
     targetUserId
@@ -519,7 +529,7 @@ export function updateUserByAdmin(
   const statusChanged = nextStatus !== existing.account_status;
   if (roleChanged || statusChanged) {
     const actorRecord =
-      actingAdmin ?? (actingAdminId ? getPublicUserById(db, actingAdminId) : null);
+      actingAdmin ?? (actingAdminId ? await getPublicUserById(db, actingAdminId) : null);
     const changes: string[] = [];
     if (roleChanged) changes.push(`role: ${existing.role} -> ${nextRole}`);
     if (statusChanged) changes.push(`status: ${existing.account_status} -> ${nextStatus}`);
@@ -531,7 +541,7 @@ export function updateUserByAdmin(
           ? 'USER_STATUS_CHANGED'
           : 'USER_UPDATED';
 
-    appendGovernanceAuditLog(db, {
+    await appendGovernanceAuditLog(db, {
       actor_id: actorRecord?.user_id ?? (actingAdminId || 'system_admin'),
       actor_name: actorRecord?.full_name ?? 'System Administrator',
       actor_role: actorRecord?.role ?? 'administrator',

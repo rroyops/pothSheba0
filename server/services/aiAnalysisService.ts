@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import { GoogleGenAI, Type } from '@google/genai';
 import { getBilingualCategoryMeta } from '../../shared/categories.ts';
 import type { BilingualText, PriorityLevel } from '../../src/types/domain.ts';
 import { getConfiguredGeminiApiKey } from '../config/env.ts';
+import type { AppDatabase } from '../db/types.ts';
 import {
   ALL_SEVERITY_LEVELS,
   getPriorityLevelFromScore,
@@ -13,8 +13,8 @@ import {
   type SeverityLevelValue,
   type SrsRoleValue,
 } from '../validation/validators.ts';
-import type { PublicUserAccount } from './authService.ts';
 import { dispatchAlertsForReport } from './alertService.ts';
+import type { PublicUserAccount } from './authService.ts';
 import { getTelemetryOrigin, type TelemetryOrigin } from './iotService.ts';
 
 export class AIAnalysisServiceError extends Error {
@@ -536,6 +536,7 @@ interface RawJoinedAnalysisRow {
 function mapRawAnalysisRow(row: RawJoinedAnalysisRow): AIAnalysisDto {
   const details = parseStoredDetectedProblem(row.detected_problem);
   const catMeta = getBilingualCategoryMeta(row.category_id);
+  const priorityScore = Number(row.priority_score);
 
   return {
     analysis_id: row.analysis_id,
@@ -545,9 +546,9 @@ function mapRawAnalysisRow(row: RawJoinedAnalysisRow): AIAnalysisDto {
     reasoning: details.reasoning,
     priority_factors: details.priority_factors,
     severity_level: row.severity_level,
-    priority_score: row.priority_score,
-    priority_level: getPriorityLevelFromScore(row.priority_score),
-    confidence_score: row.confidence_score,
+    priority_score: priorityScore,
+    priority_level: getPriorityLevelFromScore(priorityScore),
+    confidence_score: Number(row.confidence_score),
     analysis_source: details.analysis_source,
     model_used: details.model_used,
     fallback_reason: details.fallback_reason,
@@ -566,7 +567,7 @@ function mapRawAnalysisRow(row: RawJoinedAnalysisRow): AIAnalysisDto {
             reading_id: row.reading_id,
             sensor_id: row.sensor_id,
             data_type: row.data_type,
-            value: row.value,
+            value: Number(row.value),
             unit: row.unit,
             is_simulated: row.source_type === 'simulated_iot',
             telemetry_origin: getTelemetryOrigin(row.source_type),
@@ -575,10 +576,10 @@ function mapRawAnalysisRow(row: RawJoinedAnalysisRow): AIAnalysisDto {
   };
 }
 
-export function listAnalysisReportCandidates(
-  db: DatabaseSync,
+export async function listAnalysisReportCandidates(
+  db: AppDatabase,
   actor: PublicUserAccount
-): AIReportCandidateDto[] {
+): Promise<AIReportCandidateDto[]> {
   if (!AI_READ_ROLES.includes(actor.role)) {
     throw new AIAnalysisServiceError(
       403,
@@ -587,37 +588,7 @@ export function listAnalysisReportCandidates(
     );
   }
 
-  const rows = db
-    .prepare(
-      `SELECT
-         r.report_id,
-         r.title,
-         r.category_id,
-         c.category_name,
-         r.current_status,
-         l.area_name,
-         l.latitude,
-         l.longitude,
-         r.submitted_at,
-         (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
-         a.analysis_id,
-         a.severity_level,
-         a.priority_score,
-         a.detected_problem,
-         a.analyzed_at
-       FROM problem_reports r
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       LEFT JOIN ai_analysis_records a ON a.analysis_id = (
-         SELECT a2.analysis_id
-         FROM ai_analysis_records a2
-         WHERE a2.report_id = r.report_id
-         ORDER BY a2.analyzed_at DESC, a2.rowid DESC
-         LIMIT 1
-       )
-       ORDER BY r.submitted_at DESC`
-    )
-    .all() as unknown as Array<{
+  const rows = await db.all<{
     report_id: string;
     title: string;
     category_id: string;
@@ -633,11 +604,40 @@ export function listAnalysisReportCandidates(
     priority_score: number | null;
     detected_problem: string | null;
     analyzed_at: string | null;
-  }>;
+  }>(
+    `SELECT
+       r.report_id,
+       r.title,
+       r.category_id,
+       c.category_name,
+       r.current_status,
+       l.area_name,
+       l.latitude,
+       l.longitude,
+       r.submitted_at,
+       (SELECT COUNT(*) FROM supporting_evidence se WHERE se.report_id = r.report_id) AS evidence_count,
+       a.analysis_id,
+       a.severity_level,
+       a.priority_score,
+       a.detected_problem,
+       a.analyzed_at
+     FROM problem_reports r
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     LEFT JOIN ai_analysis_records a ON a.analysis_id = (
+       SELECT a2.analysis_id
+       FROM ai_analysis_records a2
+       WHERE a2.report_id = r.report_id
+       ORDER BY a2.analyzed_at DESC, a2.analysis_id DESC
+       LIMIT 1
+     )
+     ORDER BY r.submitted_at DESC, r.report_id DESC`
+  );
 
   return rows.map((row) => {
     const catMeta = getBilingualCategoryMeta(row.category_id);
     const parsed = row.detected_problem ? parseStoredDetectedProblem(row.detected_problem) : null;
+    const priorityScore = row.priority_score !== null ? Number(row.priority_score) : null;
     return {
       report_id: row.report_id,
       title: row.title,
@@ -645,17 +645,17 @@ export function listAnalysisReportCandidates(
       category_name: catMeta?.category_name ?? { bn: row.category_name, en: row.category_name },
       current_status: row.current_status,
       area_name: row.area_name,
-      latitude: row.latitude,
-      longitude: row.longitude,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
       submitted_at: row.submitted_at,
-      evidence_count: row.evidence_count,
+      evidence_count: Number(row.evidence_count),
       latest_analysis:
-        row.analysis_id && row.severity_level && row.priority_score !== null && row.analyzed_at
+        row.analysis_id && row.severity_level && priorityScore !== null && row.analyzed_at
           ? {
               analysis_id: row.analysis_id,
               severity_level: row.severity_level,
-              priority_score: row.priority_score,
-              priority_level: getPriorityLevelFromScore(row.priority_score),
+              priority_score: priorityScore,
+              priority_level: getPriorityLevelFromScore(priorityScore),
               analysis_source: parsed?.analysis_source ?? 'rule_based_fallback',
               analyzed_at: row.analyzed_at,
             }
@@ -664,11 +664,11 @@ export function listAnalysisReportCandidates(
   });
 }
 
-export function listAIAnalyses(
-  db: DatabaseSync,
+export async function listAIAnalyses(
+  db: AppDatabase,
   actor: PublicUserAccount,
   reportIdFilter?: string
-): AIAnalysisDto[] {
+): Promise<AIAnalysisDto[]> {
   if (!AI_READ_ROLES.includes(actor.role)) {
     throw new AIAnalysisServiceError(
       403,
@@ -681,31 +681,30 @@ export function listAIAnalyses(
   const whereClause = trimmed ? 'WHERE a.report_id = ?' : '';
   const params = trimmed ? [trimmed] : [];
 
-  const rows = db
-    .prepare(
-      `SELECT
-         a.analysis_id, a.report_id, a.reading_id, a.detected_problem,
-         a.severity_level, a.priority_score, a.confidence_score, a.analyzed_at,
-         r.title AS report_title, r.category_id, c.category_name, c.description AS category_description,
-         r.current_status, l.area_name,
-         d.sensor_id, d.data_type, d.value, d.unit, s.source_type
-       FROM ai_analysis_records a
-       JOIN problem_reports r ON r.report_id = a.report_id
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       LEFT JOIN incoming_sensor_data d ON d.reading_id = a.reading_id
-       LEFT JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-       ${whereClause}
-       ORDER BY a.analyzed_at DESC, a.rowid DESC
-       LIMIT 100`
-    )
-    .all(...params) as unknown as RawJoinedAnalysisRow[];
+  const rows = await db.all<RawJoinedAnalysisRow>(
+    `SELECT
+       a.analysis_id, a.report_id, a.reading_id, a.detected_problem,
+       a.severity_level, a.priority_score, a.confidence_score, a.analyzed_at,
+       r.title AS report_title, r.category_id, c.category_name, c.description AS category_description,
+       r.current_status, l.area_name,
+       d.sensor_id, d.data_type, d.value, d.unit, s.source_type
+     FROM ai_analysis_records a
+     JOIN problem_reports r ON r.report_id = a.report_id
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     LEFT JOIN incoming_sensor_data d ON d.reading_id = a.reading_id
+     LEFT JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+     ${whereClause}
+     ORDER BY a.analyzed_at DESC, a.analysis_id DESC
+     LIMIT 100`,
+    ...params
+  );
 
   return rows.map(mapRawAnalysisRow);
 }
 
 export async function analyzeRoadProblemReport(
-  db: DatabaseSync,
+  db: AppDatabase,
   actor: PublicUserAccount,
   input: {
     report_id: unknown;
@@ -738,40 +737,38 @@ export async function analyzeRoadProblemReport(
 
   const force = input.force === true;
 
-  const reportRow = db
-    .prepare(
-      `SELECT
-         r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
-         c.category_name,
-         l.latitude, l.longitude, l.address, l.area_name
-       FROM problem_reports r
-       JOIN categories c ON c.category_id = r.category_id
-       JOIN location_data l ON l.location_id = r.location_id
-       WHERE upper(r.report_id) = upper(?)`
-    )
-    .get(reportId) as
-    | {
-        report_id: string;
-        title: string;
-        description: string;
-        category_id: string;
-        current_status: ReportStatusValue;
-        submitted_at: string;
-        category_name: string;
-        latitude: number;
-        longitude: number;
-        address: string;
-        area_name: string;
-      }
-    | undefined;
+  const reportRow = await db.get<{
+    report_id: string;
+    title: string;
+    description: string;
+    category_id: string;
+    current_status: ReportStatusValue;
+    submitted_at: string;
+    category_name: string;
+    latitude: number;
+    longitude: number;
+    address: string;
+    area_name: string;
+  }>(
+    `SELECT
+       r.report_id, r.title, r.description, r.category_id, r.current_status, r.submitted_at,
+       c.category_name,
+       l.latitude, l.longitude, l.address, l.area_name
+     FROM problem_reports r
+     JOIN categories c ON c.category_id = r.category_id
+     JOIN location_data l ON l.location_id = r.location_id
+     WHERE upper(r.report_id) = upper(?)`,
+    reportId
+  );
 
   if (!reportRow) {
     throw new AIAnalysisServiceError(404, 'REPORT_NOT_FOUND', 'ProblemReport not found.');
   }
 
-  const evidenceRows = db
-    .prepare(`SELECT file_type FROM supporting_evidence WHERE report_id = ?`)
-    .all(reportRow.report_id) as Array<{ file_type: string }>;
+  const evidenceRows = await db.all<{ file_type: string }>(
+    `SELECT file_type FROM supporting_evidence WHERE report_id = ?`,
+    reportRow.report_id
+  );
   const evidenceTypes = Array.from(new Set(evidenceRows.map((e) => e.file_type)));
 
   interface LinkedReadingRow {
@@ -788,14 +785,13 @@ export async function analyzeRoadProblemReport(
   let linkedReading: LinkedReadingRow | null = null;
 
   if (requestedReadingId) {
-    const found = db
-      .prepare(
-        `SELECT d.reading_id, d.sensor_id, s.sensor_type, s.source_type, d.data_type, d.value, d.unit, d.received_at
-         FROM incoming_sensor_data d
-         JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-         WHERE d.reading_id = ?`
-      )
-      .get(requestedReadingId) as LinkedReadingRow | undefined;
+    const found = await db.get<LinkedReadingRow>(
+      `SELECT d.reading_id, d.sensor_id, s.sensor_type, s.source_type, d.data_type, d.value, d.unit, d.received_at
+       FROM incoming_sensor_data d
+       JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+       WHERE d.reading_id = ?`,
+      requestedReadingId
+    );
 
     if (!found) {
       throw new AIAnalysisServiceError(
@@ -804,20 +800,18 @@ export async function analyzeRoadProblemReport(
         'Specified sensor reading was not found.'
       );
     }
-    linkedReading = found;
+    linkedReading = { ...found, value: Number(found.value) };
   } else {
-    // Auto-correlate latest reading directly linked to this report if available
-    const autoReading = db
-      .prepare(
-        `SELECT d.reading_id, d.sensor_id, s.sensor_type, s.source_type, d.data_type, d.value, d.unit, d.received_at
-         FROM incoming_sensor_data d
-         JOIN iot_sensors s ON s.sensor_id = d.sensor_id
-         WHERE d.report_id = ?
-         ORDER BY d.received_at DESC, d.rowid DESC
-         LIMIT 1`
-      )
-      .get(reportRow.report_id) as LinkedReadingRow | undefined;
-    linkedReading = autoReading ?? null;
+    const autoReading = await db.get<LinkedReadingRow>(
+      `SELECT d.reading_id, d.sensor_id, s.sensor_type, s.source_type, d.data_type, d.value, d.unit, d.received_at
+       FROM incoming_sensor_data d
+       JOIN iot_sensors s ON s.sensor_id = d.sensor_id
+       WHERE d.report_id = ?
+       ORDER BY d.received_at DESC, d.reading_id DESC
+       LIMIT 1`,
+      reportRow.report_id
+    );
+    linkedReading = autoReading ? { ...autoReading, value: Number(autoReading.value) } : null;
   }
 
   const fingerprint = crypto
@@ -837,11 +831,13 @@ export async function analyzeRoadProblemReport(
     .slice(0, 16);
 
   if (!force) {
-    const latestExisting = listAIAnalyses(db, actor, reportRow.report_id)[0];
+    const existingList = await listAIAnalyses(db, actor, reportRow.report_id);
+    const latestExisting = existingList[0];
     if (latestExisting) {
-      const latestRaw = db
-        .prepare(`SELECT detected_problem FROM ai_analysis_records WHERE analysis_id = ?`)
-        .get(latestExisting.analysis_id) as { detected_problem: string } | undefined;
+      const latestRaw = await db.get<{ detected_problem: string }>(
+        `SELECT detected_problem FROM ai_analysis_records WHERE analysis_id = ?`,
+        latestExisting.analysis_id
+      );
       if (latestRaw) {
         const parsed = parseStoredDetectedProblem(latestRaw.detected_problem);
         if (parsed.input_fingerprint === fingerprint) {
@@ -878,8 +874,8 @@ export async function analyzeRoadProblemReport(
       category_label: categoryLabel,
       area_name: reportRow.area_name,
       address: reportRow.address,
-      latitude: reportRow.latitude,
-      longitude: reportRow.longitude,
+      latitude: Number(reportRow.latitude),
+      longitude: Number(reportRow.longitude),
       evidence_count: evidenceRows.length,
       evidence_types: evidenceTypes,
       reading: linkedReading,
@@ -940,39 +936,30 @@ export async function analyzeRoadProblemReport(
     sensor_context_label: sensorContextLabel,
   });
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
+  const reusedAnalysisId = await db.transaction(async (tx) => {
     if (!force) {
-      const concurrentExisting = db
-        .prepare(
-          `SELECT analysis_id, detected_problem
-           FROM ai_analysis_records
-           WHERE report_id = ?
-           ORDER BY analyzed_at DESC, rowid DESC
-           LIMIT 1`
-        )
-        .get(reportRow.report_id) as { analysis_id: string; detected_problem: string } | undefined;
+      const concurrentExisting = await tx.get<{ analysis_id: string; detected_problem: string }>(
+        `SELECT analysis_id, detected_problem
+         FROM ai_analysis_records
+         WHERE report_id = ?
+         ORDER BY analyzed_at DESC, analysis_id DESC
+         LIMIT 1`,
+        reportRow.report_id
+      );
 
       if (
         concurrentExisting &&
         parseStoredDetectedProblem(concurrentExisting.detected_problem).input_fingerprint === fingerprint
       ) {
-        db.exec('COMMIT;');
-        const reused = listAIAnalyses(db, actor, reportRow.report_id).find(
-          (item) => item.analysis_id === concurrentExisting.analysis_id
-        );
-        if (reused) {
-          return { ...reused, reused_existing: true };
-        }
+        return concurrentExisting.analysis_id;
       }
     }
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO ai_analysis_records (
          analysis_id, report_id, reading_id, detected_problem,
          severity_level, priority_score, confidence_score, analyzed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       analysisId,
       reportRow.report_id,
       linkedReading?.reading_id ?? null,
@@ -988,7 +975,7 @@ export async function analyzeRoadProblemReport(
       analysisOutput.severity_level === 'critical' ||
       analysisOutput.priority_score >= 60
     ) {
-      dispatchAlertsForReport(db, {
+      await dispatchAlertsForReport(tx, {
         reportId: reportRow.report_id,
         areaName: reportRow.area_name,
         title: reportRow.title,
@@ -1001,13 +988,19 @@ export async function analyzeRoadProblemReport(
       });
     }
 
-    db.exec('COMMIT;');
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
+    return null;
+  });
+
+  if (reusedAnalysisId) {
+    const reused = (await listAIAnalyses(db, actor, reportRow.report_id)).find(
+      (item) => item.analysis_id === reusedAnalysisId
+    );
+    if (reused) {
+      return { ...reused, reused_existing: true };
+    }
   }
 
-  const saved = listAIAnalyses(db, actor, reportRow.report_id).find(
+  const saved = (await listAIAnalyses(db, actor, reportRow.report_id)).find(
     (item) => item.analysis_id === analysisId
   );
 

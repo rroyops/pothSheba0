@@ -1,17 +1,15 @@
-import { getServerConfig } from '../config/env.ts';
 import { closeDatabase, createDatabaseConnection } from './connection.ts';
 import { runMigrations } from './migrate.ts';
 
-function main(): void {
-  const config = getServerConfig();
-  const db = createDatabaseConnection(config.databasePath);
+async function main(): Promise<void> {
+  const db = createDatabaseConnection();
   try {
-    const result = runMigrations(db);
+    const result = await runMigrations(db);
     console.log(
       JSON.stringify(
         {
           status: 'initialized',
-          databasePath: config.databasePath,
+          dialect: db.dialect,
           schemaVersion: result.currentVersion,
           appliedVersions: result.appliedVersions,
           tableCount: result.tables.length,
@@ -22,9 +20,12 @@ function main(): void {
       )
     );
   } finally {
-    db.close();
-    closeDatabase();
+    await db.close();
+    await closeDatabase();
   }
 }
 
-main();
+main().catch((err) => {
+  console.error('Database initialization failed:', err);
+  process.exit(1);
+});

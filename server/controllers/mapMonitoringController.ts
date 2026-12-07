@@ -18,10 +18,14 @@ function handleMonitoringError(err: unknown, res: Response, next: NextFunction):
   next(err);
 }
 
-export function getSmartMapHandler(req: Request, res: Response, next: NextFunction): void {
+export async function getSmartMapHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
-    const data = getSmartMapData(db, {
+    const data = await getSmartMapData(db, {
       category_id: typeof req.query.category_id === 'string' ? req.query.category_id : undefined,
       severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
@@ -36,14 +40,14 @@ export function getSmartMapHandler(req: Request, res: Response, next: NextFuncti
   }
 }
 
-export function getWaterloggingMonitorHandler(
+export async function getWaterloggingMonitorHandler(
   req: Request,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   try {
     const db = getDatabase();
-    const data = getWaterloggingMonitorData(db, req.authUser!, {
+    const data = await getWaterloggingMonitorData(db, req.authUser!, {
       severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
       status: typeof req.query.status === 'string' ? req.query.status : undefined,
       q: typeof req.query.q === 'string' ? req.query.q : undefined,
@@ -54,10 +58,14 @@ export function getWaterloggingMonitorHandler(
   }
 }
 
-export function getHazardMonitorHandler(req: Request, res: Response, next: NextFunction): void {
+export async function getHazardMonitorHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
-    const data = getHazardMonitorData(db, req.authUser!, {
+    const data = await getHazardMonitorData(db, req.authUser!, {
       category_id: typeof req.query.category_id === 'string' ? req.query.category_id : undefined,
       severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
       q: typeof req.query.q === 'string' ? req.query.q : undefined,

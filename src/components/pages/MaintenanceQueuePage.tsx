@@ -10,6 +10,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import {
+  MAX_EVIDENCE_BATCH_BYTES,
   MAX_EVIDENCE_FILES_PER_REPORT,
   validateEvidenceMetadata,
 } from '../../../shared/validation';
@@ -177,6 +178,14 @@ export function MaintenanceQueuePage({
         e.target.value = '';
         return;
       }
+    }
+
+    const totalBatchBytes = picked.reduce((sum, f) => sum + f.size, 0);
+    if (totalBatchBytes > MAX_EVIDENCE_BATCH_BYTES) {
+      setErrorMessage(t.reportForm.validation.EVIDENCE_BATCH_TOO_LARGE);
+      setEvidenceFiles([]);
+      e.target.value = '';
+      return;
     }
 
     setEvidenceFiles(picked);

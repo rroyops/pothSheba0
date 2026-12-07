@@ -26,25 +26,29 @@ export function getAIStatusHandler(_req: Request, res: Response): void {
   });
 }
 
-export function listReportCandidatesHandler(
+export async function listReportCandidatesHandler(
   req: Request,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   try {
     const db = getDatabase();
-    const reports = listAnalysisReportCandidates(db, req.authUser!);
+    const reports = await listAnalysisReportCandidates(db, req.authUser!);
     res.status(200).json({ reports });
   } catch (err) {
     handleAIError(err, res, next);
   }
 }
 
-export function listAIAnalysesHandler(req: Request, res: Response, next: NextFunction): void {
+export async function listAIAnalysesHandler(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   try {
     const db = getDatabase();
     const reportId = typeof req.query.report_id === 'string' ? req.query.report_id : undefined;
-    const analyses = listAIAnalyses(db, req.authUser!, reportId);
+    const analyses = await listAIAnalyses(db, req.authUser!, reportId);
     res.status(200).json({ analyses });
   } catch (err) {
     handleAIError(err, res, next);

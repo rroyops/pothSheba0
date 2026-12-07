@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
-import { getDatabase } from '../db/connection.ts';
+import { getServerConfig, isCorsOriginAllowed } from '../config/env.ts';
+import { ensureDatabaseReady } from '../db/connection.ts';
 import {
   clearSessionCookie,
   parseCookieHeader,
@@ -18,35 +19,45 @@ declare global {
   }
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
-  const payload = verifySessionToken(token);
-
-  if (!payload) {
-    if (token) {
-      clearSessionCookie(req, res);
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
+    if (!token) {
+      res.status(401).json({
+        error: 'Authentication required.',
+        code: 'UNAUTHENTICATED',
+      });
+      return;
     }
-    res.status(401).json({
-      error: 'Authentication required.',
-      code: 'UNAUTHENTICATED',
-    });
-    return;
-  }
 
-  const db = getDatabase();
-  const user = getPublicUserById(db, payload.uid);
-  if (!user || user.account_status !== 'active' || user.role !== payload.role) {
-    revokeSessionToken(token);
-    clearSessionCookie(req, res);
-    res.status(401).json({
-      error: 'Session is no longer active.',
-      code: 'SESSION_INVALID',
-    });
-    return;
-  }
+    const db = await ensureDatabaseReady();
+    const payload = await verifySessionToken(db, token);
 
-  req.authUser = user;
-  next();
+    if (!payload) {
+      clearSessionCookie(req, res);
+      res.status(401).json({
+        error: 'Authentication required.',
+        code: 'UNAUTHENTICATED',
+      });
+      return;
+    }
+
+    const user = await getPublicUserById(db, payload.uid);
+    if (!user || user.account_status !== 'active' || user.role !== payload.role) {
+      await revokeSessionToken(db, token);
+      clearSessionCookie(req, res);
+      res.status(401).json({
+        error: 'Session is no longer active.',
+        code: 'SESSION_INVALID',
+      });
+      return;
+    }
+
+    req.authUser = user;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function requireRoles(...allowedRoles: SrsRoleValue[]) {
@@ -101,6 +112,14 @@ export function requireSameOriginOrHeader(req: Request, res: Response, next: Nex
       }
     } catch {
       // Invalid Origin header; reject below
+    }
+  }
+
+  if (typeof origin === 'string') {
+    const config = getServerConfig();
+    if (isCorsOriginAllowed(origin, config.corsAllowedOrigins)) {
+      next();
+      return;
     }
   }
 

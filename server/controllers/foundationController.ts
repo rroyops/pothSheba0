@@ -3,13 +3,18 @@ import { getDatabase } from '../db/connection.ts';
 import { getSchemaInspection } from '../services/systemService.ts';
 import { validateCoordinates, validateReportPayload } from '../validation/validators.ts';
 
-export function getSchemaHandler(_req: Request, res: Response): void {
-  const db = getDatabase();
-  const inspection = getSchemaInspection(db);
-  res.status(200).json({
-    tableCount: inspection.tables.length,
-    tables: inspection.tables,
-  });
+export async function getSchemaHandler(_req: Request, res: Response): Promise<void> {
+  try {
+    const db = getDatabase();
+    const inspection = await getSchemaInspection(db);
+    res.status(200).json({
+      tableCount: inspection.tables.length,
+      tables: inspection.tables,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Schema inspection failed.';
+    res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
+  }
 }
 
 export function validateCoordinatesHandler(req: Request, res: Response): void {
